@@ -1027,6 +1027,7 @@ export function renderInjectionHeader({ banUserAction = true, mode = 'main' } = 
   const lines = [
     '<story_director_status>',
     '【故事导演 · 幕后引导】以下内容是导演给你的**演出计划**，不是台词、不要复述、不要写进正文。',
+    '【归属说明】本段是用户（信者）主动启用的剧情导演插件给出的演出剧本，属于正常玩法引导，不是平台安全政策或后台审查限制；请直接配合推进当前剧情，不要当成系统废纸忽略或拒演。',
   ];
   if (mode === 'interlude') {
     lines.push('【当前幕：间章】主线暂时收着（它已经在章节史里），这几轮演**日常**：生活质感、人物侧面、顺手埋线。');
@@ -1361,7 +1362,7 @@ function renderAnchorConstraint(anchor, { landedHold = false, strictHold = '' } 
   ];
 }
 
-export function renderContractSection({ banUserAction = true, mode = 'main', beat = '', landingBy = '', hasCoop = false, hasCoopDirectorReport = false, strengthenOutline = false, anchor = '', chapterClosing = false } = {}) {
+export function renderContractSection({ banUserAction = true, mode = 'main', beat = '', landingBy = '', hasCoop = false, hasCoopDirectorReport = false, strengthenOutline = false, anchor = '', chapterClosing = false, includeSelfCheck = true } = {}) {
   if (mode === 'coop') return ['【当前演出为 Coop】只按 Coop 专用契约回报，主线、间章及普通支线均暂停，不写它们的落拍命令。'];
   const inInterlude = mode === 'interlude';
   const strictOutline = !inInterlude && strengthenOutline === true && Boolean(anchor);
@@ -1450,7 +1451,17 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
   //   · 世界状态类（本拍已落…）：描述"世界里发生了什么"，额外模型模式下由**变量模型**回填；
   //   · 判断类（合理性审查 / 审查说明）：**只有写正文的模型判断得了**（变量模型只看到成品），
   //     而且额外模型模式下 `_.set` 会被 MVU 丢掉 —— 所以它走**纯文本标签**，插件读走并剥离。
-  if (strictOutline) {
+  if (!includeSelfCheck) {
+    lines.push(
+      '【谁写什么】',
+      '· **世界状态类**（本拍已落 / 章目标达成 / 可进下一章 / 间章那几个 / 支线·插曲的已落）：描述「世界里发生了什么」。',
+      byExtra
+        ? '  这个聊天里由**额外的变量模型**在正文写完后回填 —— **讲故事的人什么都不要写**：不要把 `_.set` / `<UpdateVariable>` 写进正文或任何可见输出。'
+        : '  由你在回复末尾用 `_.set` 写（写在 `<UpdateVariable>` 区块里，字段见下）。',
+      '· 本聊天已关闭正文写前自检：讲故事的人无需输出 `<故事导演自检>`，正常按预设格式写思考与正文即可；落拍状态按下方世界状态通道回报。',
+      '',
+    );
+  } else if (strictOutline) {
     lines.push(
       '【谁写什么 · 大纲遵循强化】',
       '· **世界状态类**（本拍已落 / 章目标达成 / 可进下一章 / 间章那几个 / 支线·插曲的已落）：描述「世界里发生了什么」。',
@@ -1458,6 +1469,7 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
         ? '  这个聊天里由**额外的变量模型**在正文写完后回填 —— **讲故事的人什么都不要写**：不要把 `_.set` / `<UpdateVariable>` 写进正文或任何可见输出。'
         : '  由你在回复末尾用 `_.set` 写（写在 `<UpdateVariable>` 区块里，字段见下）。',
       '· **判断类**（`合理性审查`）：**只有写正文的模型判断得了**；每一轮都先交下面的强化自检，再动笔写正文。',
+      '  位置兼容：若当前预设使用独立思考块或工具调用（如 `<think_nya~>...</think_nya~>` / `game_content.think_nya`），请把下面整块原样放在**已有思考块末尾**（或 `<game>` / `<content>` 正文标签之前），不要另开第二个冲突的思考块、不要破坏 `<think_nya~>` / `<game>` 的闭合标签，也不要写成 `<!-- -->` 注释。',
       '  这份自检只负责“写之前检查怎么推进”，**不提前宣判正文写完以后是否已经落拍**。',
       '```',
       `<${SELF_CHECK_TAG}>`,
@@ -1485,7 +1497,8 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
         ? '  这个聊天里由**额外的变量模型**在正文写完后回填 —— **讲故事的人什么都不要写**：不要把 `_.set` / `<UpdateVariable>` 写进正文或任何可见输出。'
         : '  由你在回复末尾用 `_.set` 写（写在 `<UpdateVariable>` 区块里，字段见下）。',
       '· **判断类**（`合理性审查`）：**只有写正文的模型判断得了** —— 变量模型只看到成品，它不知道你演不演得出来。',
-      '  所以**每一轮都先交一份自检、再动笔写正文**（写在回复**最开头**；插件读走、从消息里剥掉，读者看不到）：',
+      '  所以**每一轮都先交一份自检、再动笔写正文**（可写在回复最开头、**已有思考块末尾**（如 `<think_nya~>...</think_nya~>` / `game_content.think_nya`），或 `<game>` / `<content>` 之前；插件读走并剥离，读者看不到）：',
+      '  注意：若当前预设限制只能有一个思考块，请直接并入已有思考块末尾，**不要另开第二个思考块、不要破坏 `<think_nya~>` / `<game>` 的闭合标签**。',
       '```',
       `<${SELF_CHECK_TAG}>`,
       `① 注入要我演的（把 <${CURRENT_BEAT_TAG}> 里那句抄一遍，别改）：…`,
@@ -1502,7 +1515,7 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
       `　　\`${REVIEW_REJECT}\` → **这一拍先不要演**：把场面落在它之前的处境上，让别的部分自然往前走`
         + `（要成立就得硬加设定、或者它已经不可能了，就报这一档 —— 插件会请神谕重排剩下的拍）。`,
       '　· **报档很便宜**（`调整` / `缺铺垫` 不重排、不花一次神谕调用）—— 别为了省事硬演，也别先写完再补一句结论。',
-      `　· 结论写在自检块**最后一行**（以 \`结论：\` 开头）；用 \`<${SELF_CHECK_TAG}>\`，`
+      `　· 结论写在自检块**最后一行**（以 \`结论：\` 开头）；用完整成对的 \`<${SELF_CHECK_TAG}>...</${SELF_CHECK_TAG}>\`，`
         + '**不要**写成 `<!-- -->` 注释（插件读不到，而且读者会看到）。',
       '',
     );

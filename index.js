@@ -326,6 +326,7 @@ const DEFAULT = {
     injectThreads: true,
     injectInterludes: true,
     injectContract: true,
+    injectSelfCheck: true,
     /**
      * 强制「不安排 {{user}} 的行为」。**默认必须开着**：
      * 剧情该由「世界里发生了什么 + 别人的行动 + 伏笔」推动，而不是替玩家安排他要去做什么。
@@ -2002,6 +2003,7 @@ function syncMainInjection() {
                 strengthenOutline,
                 anchor: strengthenOutline ? currentAnchor(main) : '',
                 chapterClosing,
+                includeSelfCheck: settings().injectSelfCheck !== false,
             }).join('\n'))
             : '';
         const contract = [mainContract, coopContract].filter(Boolean).join('\n\n');
@@ -2057,6 +2059,7 @@ function renderDiagnostics(text = null, contract = null) {
                     banUserAction: settings().banUserAction !== false,
                     strengthenOutline: settings().strengthenOutline === true,
                     anchor: settings().strengthenOutline === true ? currentAnchor(main) : '',
+                    includeSelfCheck: settings().injectSelfCheck !== false,
                 }).join('\n')
                 : '（变量契约注入已关）');
     }
@@ -2188,7 +2191,7 @@ function harvestReviewTag(messageId) {
         // ★ 0.38.5：自检块搬到了**回复最开头**（用户点破的：写在正文后面等于事后补签 ——
         //   正文都生成完了，判断还有什么用）。于是「没闭合就从这儿全砍」这条老纪律**不能照用**：
         //   块在开头时那样会把整篇正文连坐吃掉。改成按位置判断：
-        //     · 标签后面还有**正文开头标志**（`### 正文` / `<content>`）→ 砍到那个标志为止（正文留下）；
+        //     · 标签后面还有**正文开头标志**（`### 正文` / `<content>` / `<game>`）或已有思考块闭合标签（`</think_nya~>` / `</report_nya~>`）→ 砍到那个标志为止（思考块闭合与正文完整留下）；
         //     · 没有标志、但标签在**前半段**（块在开头）→ 砍到第一个空行（块与正文之间那道缝）；
         //     · 其余（块在末尾，或认不出来）→ 照旧全砍：标签之后本来就不该有正文。
         //   ★ 0.38.6：残留检测也认注释式写法（`<!-- 故事导演自检` 没闭合）。
@@ -2196,7 +2199,7 @@ function harvestReviewTag(messageId) {
             const stray = cleaned.search(new RegExp(`<\\/?${tag}|<!--\\s*${tag}`, 'i'));
             if (stray < 0) continue;
             const rest = cleaned.slice(stray);
-            const storyAt = rest.search(/###\s*正文|<content>/);
+            const storyAt = rest.search(/###\s*正文|<content\b|<game\b|<\/(?:think_nya|report_nya)~?>/i);
             if (storyAt > 0) cleaned = cleaned.slice(0, stray) + rest.slice(storyAt);
             else if (stray < cleaned.length * 0.5) {
                 const gap = rest.search(/\n\s*\n/);
@@ -5588,10 +5591,10 @@ function renderAboutTab() {
             <div class="sd-card-head"><span class="sd-card-title">这个插件</span><span class="sd-chip">v${esc(version || '?')}</span></div>
             <p class="sd-note">让故事**自己往下走**：自动定篇章、开章、按拍推进，间隙用间章 / 支线 / 插曲填上；设计与提示词全文在仓库 <code>model/</code> 里。</p>
             <div class="sd-row">
-                <a class="sd-btn sd-about-link" href="https://github.com/SnowIII/story-director" target="_blank" rel="noreferrer">GitHub 仓库</a>
+                <a class="sd-btn sd-about-link" href="https://github.com/zyc0711www0708/story-director" target="_blank" rel="noreferrer">GitHub 仓库</a>
                 <a class="sd-btn sd-about-link" href="${esc(m)}" target="_blank" rel="noreferrer">manifest.json</a>
             </div>
-            <p class="sd-note sd-dim">代码部分 <b>100% AI 生成</b>（不成熟，风险自担）。底座与致谢：故事神谕 Story Oracle · 酒馆助手 JS-Slash-Runner · MagVarUpdate（MVU） · ST-Prompt-Template。</p>
+            <p class="sd-note sd-dim">当前为阿库娅预设适配版（基于上游 <code>SnowIII/story-director</code> v0.49.4，MIT 协议）。代码部分 <b>100% AI 生成</b>（不成熟，风险自担）。底座与致谢：故事神谕 Story Oracle · 酒馆助手 JS-Slash-Runner · MagVarUpdate（MVU） · ST-Prompt-Template。</p>
         </div>
         <div class="sd-card">
             <div class="sd-card-head"><span class="sd-card-title">版本与回退</span>
@@ -5599,9 +5602,9 @@ function renderAboutTab() {
             <p class="sd-note"><b>不留本地备份</b>：更新世界书不再多塞一本「更新前备份」——
             <b>每一版的扩展包就是那一版世界书的存档</b>。</p>
             <div class="sd-row">
-                <a class="sd-btn sd-about-link" href="https://github.com/SnowIII/story-director/tags" target="_blank" rel="noreferrer">版本列表（Tags）</a>
-                <a class="sd-btn sd-about-link" href="https://github.com/SnowIII/story-director/releases" target="_blank" rel="noreferrer">发行版</a>
-                <a class="sd-btn sd-about-link" href="https://github.com/SnowIII/story-director/commits/main" target="_blank" rel="noreferrer">提交历史</a>
+                <a class="sd-btn sd-about-link" href="https://github.com/zyc0711www0708/story-director/tags" target="_blank" rel="noreferrer">版本列表（Tags）</a>
+                <a class="sd-btn sd-about-link" href="https://github.com/zyc0711www0708/story-director/releases" target="_blank" rel="noreferrer">发行版</a>
+                <a class="sd-btn sd-about-link" href="https://github.com/zyc0711www0708/story-director/commits/main" target="_blank" rel="noreferrer">提交历史</a>
             </div>
             <p class="sd-note sd-dim">不再留本地备份；回退就在 Tags 里选一版重装。</p>
         </div>`;
@@ -6017,6 +6020,7 @@ function renderSetTab() {
             <label class="sd-switch"><input name="inject-threads" type="checkbox"> 注入支线</label>
             <label class="sd-switch"><input name="inject-interludes" type="checkbox"> 注入插曲</label>
             <label class="sd-switch"><input name="inject-contract" type="checkbox"> 注入变量契约（落拍回报的写法）</label>
+            <label class="sd-switch"><input name="inject-self-check" type="checkbox"> <b>正文写前自检</b>（关闭后不再要求正文模型输出 &lt;故事导演自检&gt;，适合工具调用／独立思维链预设防冲突）</label>
             <label class="sd-switch"><input name="ban-user-action" type="checkbox"> <b>禁止安排 {{user}} 的行为</b>（强烈建议保持开启）</label>
             <p class="sd-note">这条管的是**剧情的引擎**：开着时，注入会硬性要求正文模型把每一拍写成「谁做了什么 → 局面变成什么样」，
             绝不替 {{user}} 说话 / 做事 / 下决定，剧情靠**别人的行动、场里的事件与伏笔**往前推。
@@ -6119,6 +6123,7 @@ function renderSetTab() {
     bind('inject-threads', 'injectThreads');
     bind('inject-interludes', 'injectInterludes');
     bind('inject-contract', 'injectContract');
+    bind('inject-self-check', 'injectSelfCheck');
     bind('ban-user-action', 'banUserAction');
     bind('inject-depth', 'injectDepth', 'value');
     bind('max-threads', 'maxThreads', 'value');

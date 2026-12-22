@@ -1,5 +1,5 @@
 {
-  "display_name": "故事导演（自动推进剧情）",
+  "display_name": "故事导演（自动推进剧情 · 阿库娅适配版）",
   "loading_order": 120,
   "requires": [],
   "optional": [],
@@ -7,7 +7,7 @@
   "css": "style.css",
   "author": "SnowIII",
   "version": "0.49.4",
-  "homePage": "https://github.com/SnowIII/story-director",
+  "homePage": "https://github.com/zyc0711www0708/story-director",
   "auto_update": true,
   "hooks": {
     "update": "onStoryDirectorUpdate"

@@ -1,6 +1,7 @@
-const ANALYSIS_TAGS=new Set(['analysis','build','think','thinking']);
+const ANALYSIS_TAGS=new Set(['analysis','build','think','thinking','think_nya','think_nya~','report_nya','report_nya~']);
+const isBodyTag=tag=>tag==='content' || tag==='game';
 function matchOpenTagAt(text,pos) {
-    const re=/<([a-zA-Z_][\w-]*)(?=[\s>/])[^<>]*>/y;
+    const re=/<([a-zA-Z_][\w-]*~?)(?=[\s>/])[^<>]*>/y;
     re.lastIndex=pos;
     const m=re.exec(text);
     return m?{tag:m[1].toLowerCase(),rawTag:m[1],end:pos+m[0].length}:null;
@@ -63,7 +64,7 @@ function findCoopReportClose(text,from) {
             const close=matchCloseTagAt(text,i,'coopreport');
             if(close>=0) return {start:i,end:close};
             const open=matchOpenTagAt(text,i);
-            if(open && (open.tag==='content' || open.tag==='coopreport' || open.tag==='updatevariable')) return null;
+            if(open && (isBodyTag(open.tag) || open.tag==='coopreport' || open.tag==='updatevariable')) return null;
         }
         i++;
     }
@@ -217,8 +218,8 @@ export function instructionSourceVariants(body,blocks) {
 }
 
 const LEGACY_VARIABLE_PAYLOAD_START=/^\s*(?:<(?:Analysis|JSONPatch)\b|_\.(?:set|add|assign|insert)\s*\(|\[\s*\{)/i;
-const PREVIOUS_VARIABLE_PAYLOAD_START=/^\s*(?:<(?:Analysis|JSON[_-]?Patch)(?=[\s>/])|<(?!content(?=[\s>/]))[a-zA-Z_][\w-]*\b[^<>]*>\s*\[\s*(?:\{|\])|_\.(?:set|add|assign|insert)\s*\(|\[\s*\{|`{3,}|~{3,})/i;
-const ADDITIONAL_PAYLOAD_START=/^\s*(?:\/[*/]|<(?:build|think|thinking)(?=[\s>/])|_\.(?:remove|delete|unset)\s*\()/i;
+const PREVIOUS_VARIABLE_PAYLOAD_START=/^\s*(?:<(?:Analysis|JSON[_-]?Patch)(?=[\s>/])|<(?!(?:content|game)(?=[\s>/]))[a-zA-Z_][\w-]*\b[^<>]*>\s*\[\s*(?:\{|\])|_\.(?:set|add|assign|insert)\s*\(|\[\s*\{|`{3,}|~{3,})/i;
+const ADDITIONAL_PAYLOAD_START=/^\s*(?:\/[*/]|<(?:build|think|thinking|think_nya~?|report_nya~?)(?=[\s>/])|_\.(?:remove|delete|unset)\s*\()/i;
 const VARIABLE_PAYLOAD_START=new RegExp(PREVIOUS_VARIABLE_PAYLOAD_START.source+'|'+ADDITIONAL_PAYLOAD_START.source,'i');
 const ADDED_VARIABLE_BLOCK=new RegExp('<UpdateVariable(?=[\\s>/])[^<>]*>'+ADDITIONAL_PAYLOAD_START.source.slice(1),'i');
 
@@ -234,8 +235,9 @@ function scanTopLevel(raw,{ignoreFences=false,keepInstructions=false,payloadStar
         }
         if(text[i]!=='<') {i++;continue;}
         const closeContent=matchCloseTagAt(text,i,'content');
-        if(closeContent>=0) {
-            pendingUv=null;contentDepth=Math.max(0,contentDepth-1);i=closeContent;continue;
+        const closeBody=closeContent>=0?closeContent:matchCloseTagAt(text,i,'game');
+        if(closeBody>=0) {
+            pendingUv=null;contentDepth=Math.max(0,contentDepth-1);i=closeBody;continue;
         }
         const closeUv=matchCloseTagAt(text,i,'updatevariable');
         if(closeUv>=0) {
@@ -250,11 +252,11 @@ function scanTopLevel(raw,{ignoreFences=false,keepInstructions=false,payloadStar
         if(ANALYSIS_TAGS.has(open.tag)) {
             const close=findCloseTag(text,open.end,open.tag,{nested:true});
             if(close) {analysisRanges.push([i,close.end]);i=close.end;continue;}
-            const story=text.slice(open.end).search(/<content\b|###\s*正文/i);
+            const story=text.slice(open.end).search(/<(?:content|game)\b|###\s*正文/i);
             if(story>=0) {analysisRanges.push([i,open.end+story]);i=open.end+story;continue;}
             analysisRanges.push([i,text.length]);break;
         }
-        if(open.tag==='content') {pendingUv=null;contentDepth++;i=open.end;continue;}
+        if(isBodyTag(open.tag)) {pendingUv=null;contentDepth++;i=open.end;continue;}
         if(open.tag==='updatevariable' && !contentDepth) {
             if(payloadStart.test(text.slice(open.end))) {
                 pendingUv=null;
@@ -270,7 +272,7 @@ function scanTopLevel(raw,{ignoreFences=false,keepInstructions=false,payloadStar
                 reportRanges.push({from:i,to:close.end,innerFrom:open.end,innerTo:close.start,closed:true});
                 i=close.end;continue;
             }
-            if(!/<(?:content|coopreport|updatevariable)(?=[\s>/])/i.test(text.slice(open.end))) {
+            if(!/<(?:content|game|coopreport|updatevariable)(?=[\s>/])/i.test(text.slice(open.end))) {
                 reportRanges.push({from:i,to:text.length,innerFrom:open.end,innerTo:text.length,closed:false});
             }
             i=open.end;continue;
@@ -316,7 +318,7 @@ export function innerTagBlocks(block) {
     const closeMatch=text.match(/<\/UpdateVariable\s*>$/i);
     const innerEnd=closeMatch?text.length-closeMatch[0].length:text.length;
     const lastCloseByTag=new Map();
-    for(const m of text.slice(open.end,innerEnd).matchAll(/<\/([a-zA-Z_][\w-]*)\s*>/g)) {
+    for(const m of text.slice(open.end,innerEnd).matchAll(/<\/([a-zA-Z_][\w-]*~?)\s*>/g)) {
         lastCloseByTag.set(m[1].toLowerCase(),open.end+m.index);
     }
     const blocks=[], maskRanges=[[0,open.end]];
