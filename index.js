@@ -22,6 +22,10 @@ import { designTemplates, preserveDesignTemplates } from './coop/design-worldboo
 import { setPromptEntries, FIELD_PROMPTS, fieldPromptName, FIELD_PROMPT_DEFAULT_NOTE } from './prompt-worldbook.js';
 import { createMessageRefreshQueue } from './message-render.js';
 import { createUpdateReloader } from './update-reload.js';
+import {
+    normalizeCustomApiConfig, upsertApiProfile, applyApiProfile, deleteApiProfile,
+    fetchCustomModels, runCustomApi, testCustomApiConnection,
+} from './custom-api.js';
 import { extension_settings } from '../../../extensions.js';
 import {
     eventSource, event_types, saveSettingsDebounced, saveSettings,
@@ -110,6 +114,16 @@ function probeOracleCaps() {
 /** 兼容性结论：缺了什么、会怎样、怎么办。 */
 function oracleCompatReport() {
     probeOracleCaps();
+    if (usingCustomApi()) {
+        const cfg = customApiConfig();
+        const missing = [];
+        if (!cfg.endpoint) missing.push('独立 API 地址为空（请在「设定 → 模型连接」填写 API 地址）');
+        if (!cfg.model) missing.push('独立 API 模型为空（请在「设定 → 模型连接」拉取并选择或手动填写模型名）');
+        const fatal = missing.length > 0;
+        const notes = [...missing];
+        if (!oracleCaps.present) notes.push('未检测到故事神谕（独立 API 仍可生成，但上下文/世界书构建会降级）');
+        return { caps: { ...oracleCaps, run: !fatal }, missing: notes, ok: !notes.length, fatal, mode: 'custom' };
+    }
     const missing = [];
     if (!oracleCaps.present) missing.push('整个接口都没挂出来（window.StoryOracleAPI）——故事神谕没装、没启用，或版本太老（Hook API 是 1.21 起才有的）');
     else if (!oracleCaps.run) missing.push('run()：拿不到模型连接，插件无法生成任何剧情');
@@ -119,7 +133,7 @@ function oracleCompatReport() {
     if (oracleCaps.present && !oracleCaps.registerMode) missing.push('registerMode()：无法在神谕窗口里加「故事导演」模式（1.21 起才有）');
     if (oracleCaps.present && !oracleCaps.addMessageAction) missing.push('addMessageAction()：神谕回复下方不会有「采用为本故事的下一章」按钮');
     const fatal = !oracleCaps.present || !oracleCaps.run;
-    return { caps: { ...oracleCaps }, missing, ok: !missing.length, fatal };
+    return { caps: { ...oracleCaps }, missing, ok: !missing.length, fatal, mode: 'oracle' };
 }
 
 const ORACLE_MODE_ID = 'story-director';
@@ -327,6 +341,7 @@ const DEFAULT = {
     injectInterludes: true,
     injectContract: true,
     injectSelfCheck: true,
+    customApi: normalizeCustomApiConfig(),
     /**
      * 强制「不安排 {{user}} 的行为」。**默认必须开着**：
      * 剧情该由「世界里发生了什么 + 别人的行动 + 伏笔」推动，而不是替玩家安排他要去做什么。
@@ -2044,7 +2059,9 @@ function renderDiagnostics(text = null, contract = null) {
                 if (installed === bundled) return `世界书版本：${installed}（最新）`;
                 return `世界书版本：酒馆 ${installed} · 自带 ${bundled} ⚠ 需要更新（点「安装／重装」或开着自动更新）`;
             })(),
-            `神谕接口：${(() => { const r = oracleCompatReport(); return r.fatal ? `不可用（${r.missing[0] || '未知'}）` : (r.ok ? '齐全' : `缺 ${r.missing.length} 项可选能力`); })()}`,
+            usingCustomApi()
+                ? `模型通道：独立 API（${customApiConfig().model || '未填模型'} · ${customApiConfig().viaBackend ? '后端转发' : '浏览器直连'}）`
+                : `神谕接口：${(() => { const r = oracleCompatReport(); return r.fatal ? `不可用（${r.missing[0] || '未知'}）` : (r.ok ? '齐全' : `缺 ${r.missing.length} 项可选能力`); })()}`,
             `导演：${s.autoDirector ? '自动推进中' : '已暂停'}`,
             `本聊天切片：${s.chatSliceKey || '未就绪'}`,
         ].join('　');
@@ -3532,6 +3549,27 @@ function isBackingOff(key) {
 
 function oracleApi() { return window.StoryOracleAPI; }
 
+function customApiConfig() {
+    const s = settings();
+    s.customApi = normalizeCustomApiConfig(s.customApi);
+    return s.customApi;
+}
+
+function usingCustomApi() {
+    return customApiConfig().mode === 'custom';
+}
+
+async function runDirectorModel(messages, { signal, onDelta, maxTokens } = {}) {
+    if (usingCustomApi()) {
+        return runCustomApi(customApiConfig(), messages, { signal, onDelta, maxTokens });
+    }
+    const api = oracleApi();
+    if (typeof api?.run !== 'function') {
+        throw new Error('没有可用的模型连接——需要启用「故事神谕」扩展，或在「设定 → 模型连接」切到独立 API。');
+    }
+    return api.run(messages, { signal, onDelta, maxTokens });
+}
+
 /**
  *  0.41.10：**设计调用至少给这么多输出预算。**
  *
@@ -3543,6 +3581,10 @@ function oracleApi() { return window.StoryOracleAPI; }
  */
 const DESIGN_MIN_MAX_TOKENS = 4096;
 function designMaxTokens() {
+    if (usingCustomApi()) {
+        const want = Number(customApiConfig().maxTokens);
+        return Math.max(DESIGN_MIN_MAX_TOKENS, Number.isFinite(want) && want > 0 ? Math.round(want) : 8192);
+    }
     try {
         const st = oracleApi()?.context?.getSettings?.();
         const want = Number(st?.maxTokens);
@@ -3557,6 +3599,20 @@ function designMaxTokens() {
  * （`direct` 是裸请求、`profile` 是连接配置，都不跑提示词管理器）。与其猜，不如把出口摊开。
  */
 function oracleExitInfo() {
+    if (usingCustomApi()) {
+        const cfg = customApiConfig();
+        const profile = cfg.profiles.find(p => p.id === cfg.activeProfileId);
+        return {
+            出口: cfg.viaBackend ? 'custom/backend（导演独立 API · 酒馆后端转发）' : 'custom/direct（导演独立 API · 浏览器直连）',
+            配置: profile?.name || '（未保存草稿）',
+            地址: cfg.endpoint || '（未填）',
+            模型: cfg.model || '（未填）',
+            长度上限: cfg.maxTokens,
+            实际请求上限: designMaxTokens(),
+            流式: cfg.stream,
+            温度: cfg.sendTemperature ? cfg.temperature : '（未覆盖）',
+        };
+    }
     try {
         const st = oracleApi()?.context?.getSettings?.();
         if (!st) return null;
@@ -3601,9 +3657,14 @@ function configuredSystemPrompt(builtin, options = {}) {
 
 /** 借神谕的模型连接裸调用一次（不带任何上下文 → 我们自己把上下文拼进去）。 */
 async function askOracle({ task = 'chapter', userText = '', regenerate = false, rejected = null, keep = 0, remaining = 0, quiet = true, ephemeralSystem = '', taskOpts = {} } = {}) {
-    const api = oracleApi();
-    if (typeof api?.run !== 'function') {
-        if (!quiet) toast('没有可用的模型连接——需要启用「故事神谕」扩展。也可以在主线上直接手写。', 'warning');
+    if (usingCustomApi()) {
+        const cfg = customApiConfig();
+        if (!cfg.endpoint || !cfg.model) {
+            if (!quiet) toast('请先在「设定 → 模型连接」填写独立 API 地址和模型名（或切回跟随故事神谕）。', 'warning');
+            return null;
+        }
+    } else if (typeof oracleApi()?.run !== 'function') {
+        if (!quiet) toast('没有可用的模型连接——需要启用「故事神谕」扩展，或在「设定 → 模型连接」切到独立 API。', 'warning');
         return null;
     }
     const myId = genId, ctl = genCtl, origin = chatKey();
@@ -3627,7 +3688,7 @@ async function askOracle({ task = 'chapter', userText = '', regenerate = false, 
     // ★ 0.27.6：把中断信号交下去（真掐断请求），并顺手接住流式进度让前端那行会动。
     let result;
     try {
-        result = await api.run([
+        result = await runDirectorModel([
             { role: 'system', content: system },
             { role: 'user', content: user },
         ], {
@@ -5979,8 +6040,58 @@ function renderSetTab() {
     const host = panel?.querySelector('.sd-set-tab');
     if (!host) return;
     const s = settings();
+    const apiCfg = customApiConfig();
+    const activeProfile = apiCfg.profiles.find(p => p.id === apiCfg.activeProfileId) || null;
+    const modelOptions = [...new Set([...(apiCfg.cachedModels || []), ...(apiCfg.model ? [apiCfg.model] : [])])];
     const t = (name) => `[name="${name}"]`;
     host.innerHTML = `
+        <div class="sd-card">
+            <div class="sd-card-head"><span class="sd-card-title">模型连接（独立 API）</span><span class="sd-chip">${apiCfg.mode === 'custom' ? '独立 API' : '跟随神谕'}</span></div>
+            <label class="sd-field"><span>模型调用通道</span><select name="api-mode">
+                <option value="oracle">跟随故事神谕（默认，与神谕共用 API）</option>
+                <option value="custom">使用故事导演独立 API（与神谕彻底分开）</option>
+            </select></label>
+            <div class="sd-custom-api-box" ${apiCfg.mode === 'custom' ? '' : 'hidden'}>
+                <p class="sd-sub">切到独立 API 后，篇章 / 主线 / 间章 / 支线 / 插曲和 Coop 全部走下面这份配置，不再占用故事神谕的模型接口。</p>
+                <div class="sd-row">
+                    <label class="sd-field sd-field-grow"><span>已保存配置</span><select name="api-profile-select">
+                        <option value="">（未选择 / 当前草稿）</option>
+                        ${apiCfg.profiles.map(p => `<option value="${esc(p.id)}"${p.id === apiCfg.activeProfileId ? ' selected' : ''}>${esc(p.name)}${p.model ? ` · ${esc(p.model)}` : ''}</option>`).join('')}
+                    </select></label>
+                    <label class="sd-field sd-field-grow"><span>配置名称</span><input name="api-profile-name" type="text" placeholder="例如：中转A-Gemini" value="${esc(activeProfile?.name || '')}"></label>
+                </div>
+                <div class="sd-row">
+                    <button type="button" class="sd-btn sd-api-save">${activeProfile ? '覆盖保存当前配置' : '保存配置'}</button>
+                    <button type="button" class="sd-btn sd-api-save-as">另存为新配置</button>
+                    <button type="button" class="sd-btn sd-api-delete"${activeProfile ? '' : ' disabled'}>删除配置</button>
+                </div>
+                <label class="sd-field"><span>API 地址（OpenAI 兼容）</span><input name="api-endpoint" type="text" placeholder="https://example.com 或 https://example.com/v1" value="${esc(apiCfg.endpoint)}"></label>
+                <label class="sd-switch"><input name="api-raw-url" type="checkbox"${apiCfg.rawUrl ? ' checked' : ''}> 地址原样使用（不自动补 <code>/v1</code>）</label>
+                <div class="sd-api-inline">
+                    <label class="sd-field sd-field-grow"><span>API 密钥</span><input name="api-key" type="password" placeholder="sk-..." autocomplete="off" value="${esc(apiCfg.apiKey)}"></label>
+                    <button type="button" class="sd-btn sd-api-toggle-key">显示</button>
+                </div>
+                <div class="sd-api-inline">
+                    <label class="sd-field sd-field-grow"><span>模型名称（可手填，也可拉取后选择）</span><input name="api-model" type="text" placeholder="例如：gemini-2.5-pro / gpt-4.1" value="${esc(apiCfg.model)}"></label>
+                    <button type="button" class="sd-btn sd-api-fetch-models">拉取模型</button>
+                </div>
+                <label class="sd-field"><span>已拉取模型列表（${apiCfg.cachedModels.length} 个）</span><select name="api-model-select">
+                    <option value="">${modelOptions.length ? '选择模型后自动填入上方…' : '暂无缓存，点击「拉取模型」获取'}</option>
+                    ${modelOptions.map(m => `<option value="${esc(m)}"${m === apiCfg.model ? ' selected' : ''}>${esc(m)}</option>`).join('')}
+                </select></label>
+                <label class="sd-switch"><input name="api-via-backend" type="checkbox"${apiCfg.viaBackend ? ' checked' : ''}> 经酒馆后端转发（防浏览器 CORS 跨域，推荐）</label>
+                <label class="sd-switch"><input name="api-stream" type="checkbox"${apiCfg.stream ? ' checked' : ''}> 流式输出（生成时实时跳字数）</label>
+                <div class="sd-row">
+                    <label class="sd-field"><span>最大输出长度（max_tokens，设计调用至少 4096）</span><input name="api-max-tokens" type="number" min="256" max="131072" step="256" value="${esc(String(apiCfg.maxTokens))}"></label>
+                    <label class="sd-field"><span>温度（0~2）</span><input name="api-temperature" type="number" min="0" max="2" step="0.05" value="${esc(String(apiCfg.temperature))}"></label>
+                </div>
+                <label class="sd-switch"><input name="api-send-temp" type="checkbox"${apiCfg.sendTemperature ? ' checked' : ''}> 覆盖发送温度（不勾选则由服务端默认）</label>
+                <div class="sd-row">
+                    <button type="button" class="sd-btn sd-api-test">测试连接</button>
+                </div>
+                <p class="sd-note sd-api-status"></p>
+            </div>
+        </div>
         <div class="sd-card">
             <div class="sd-card-head"><span class="sd-card-title">自动化</span></div>
             <label class="sd-switch"><input name="auto-director" type="checkbox"> <b>总开关</b>（面板顶上的 ⏻，关掉＝只手动生成与采用，插件不再自己调模型）</label>
@@ -6146,6 +6257,170 @@ function renderSetTab() {
     bind('bubble-size', 'bubbleSize', 'value');
     bind('bubble-icon', 'bubbleIcon', 'value');
 
+    const apiStatusNode = host.querySelector('.sd-api-status');
+    const setApiStatus = (msg, isError = false) => {
+        if (!apiStatusNode) return;
+        apiStatusNode.textContent = msg;
+        apiStatusNode.style.color = isError ? '#ff9f9f' : '';
+    };
+    const syncCustomApiField = (key, value) => {
+        const cfg = customApiConfig();
+        cfg[key] = value;
+        s.customApi = normalizeCustomApiConfig(cfg);
+        save();
+        if (panel && !panel.hidden) renderDiagnostics();
+    };
+    const apiModeSel = host.querySelector(t('api-mode'));
+    if (apiModeSel) {
+        apiModeSel.value = apiCfg.mode;
+        apiModeSel.addEventListener('change', () => {
+            syncCustomApiField('mode', apiModeSel.value === 'custom' ? 'custom' : 'oracle');
+            renderSetTab();
+        });
+    }
+    const apiProfileSel = host.querySelector(t('api-profile-select'));
+    const apiProfileName = host.querySelector(t('api-profile-name'));
+    apiProfileSel?.addEventListener('change', () => {
+        const id = apiProfileSel.value;
+        if (!id) {
+            syncCustomApiField('activeProfileId', '');
+            renderSetTab();
+            return;
+        }
+        const next = applyApiProfile(customApiConfig(), id);
+        if (next) {
+            s.customApi = next;
+            save();
+            renderSetTab();
+            const picked = next.profiles.find(p => p.id === id);
+            toast(`已切换到 API 配置「${picked?.name || id}」。`, 'info');
+        }
+    });
+    host.querySelector('.sd-api-save')?.addEventListener('click', () => {
+        const cur = customApiConfig();
+        const name = String(apiProfileName?.value || '').trim();
+        const { config, profile, overwritten } = upsertApiProfile(cur, name, { overwriteId: cur.activeProfileId });
+        s.customApi = config;
+        save();
+        renderSetTab();
+        toast(overwritten ? `已覆盖保存配置「${profile.name}」。` : `已保存新配置「${profile.name}」。`, 'success');
+    });
+    host.querySelector('.sd-api-save-as')?.addEventListener('click', () => {
+        const cur = customApiConfig();
+        const name = String(apiProfileName?.value || '').trim();
+        const { config, profile } = upsertApiProfile(cur, name, { overwriteId: '' });
+        s.customApi = config;
+        save();
+        renderSetTab();
+        toast(`已另存为新配置「${profile.name}」。`, 'success');
+    });
+    host.querySelector('.sd-api-delete')?.addEventListener('click', () => {
+        const cur = customApiConfig();
+        const target = cur.profiles.find(p => p.id === cur.activeProfileId);
+        if (!target) return;
+        s.customApi = deleteApiProfile(cur, target.id);
+        save();
+        renderSetTab();
+        toast(`已删除 API 配置「${target.name}」。`, 'info');
+    });
+    host.querySelector(t('api-endpoint'))?.addEventListener('input', (e) => {
+        syncCustomApiField('endpoint', String(e.target.value || '').trim());
+    });
+    host.querySelector(t('api-raw-url'))?.addEventListener('change', (e) => {
+        syncCustomApiField('rawUrl', !!e.target.checked);
+    });
+    const apiKeyInput = host.querySelector(t('api-key'));
+    apiKeyInput?.addEventListener('input', (e) => {
+        syncCustomApiField('apiKey', String(e.target.value || '').trim());
+    });
+    const toggleKeyBtn = host.querySelector('.sd-api-toggle-key');
+    toggleKeyBtn?.addEventListener('click', () => {
+        if (!apiKeyInput) return;
+        const show = apiKeyInput.type === 'password';
+        apiKeyInput.type = show ? 'text' : 'password';
+        toggleKeyBtn.textContent = show ? '隐藏' : '显示';
+    });
+    const apiModelInput = host.querySelector(t('api-model'));
+    const apiModelSel = host.querySelector(t('api-model-select'));
+    apiModelInput?.addEventListener('input', (e) => {
+        syncCustomApiField('model', String(e.target.value || '').trim());
+    });
+    apiModelSel?.addEventListener('change', () => {
+        if (!apiModelSel.value) return;
+        syncCustomApiField('model', apiModelSel.value);
+        if (apiModelInput) apiModelInput.value = apiModelSel.value;
+    });
+    host.querySelector(t('api-via-backend'))?.addEventListener('change', (e) => {
+        syncCustomApiField('viaBackend', !!e.target.checked);
+    });
+    host.querySelector(t('api-stream'))?.addEventListener('change', (e) => {
+        syncCustomApiField('stream', !!e.target.checked);
+    });
+    host.querySelector(t('api-max-tokens'))?.addEventListener('change', (e) => {
+        syncCustomApiField('maxTokens', Number(e.target.value));
+        e.target.value = String(customApiConfig().maxTokens);
+    });
+    host.querySelector(t('api-temperature'))?.addEventListener('change', (e) => {
+        syncCustomApiField('temperature', Number(e.target.value));
+        e.target.value = String(customApiConfig().temperature);
+    });
+    host.querySelector(t('api-send-temp'))?.addEventListener('change', (e) => {
+        syncCustomApiField('sendTemperature', !!e.target.checked);
+    });
+    const fetchModelsBtn = host.querySelector('.sd-api-fetch-models');
+    fetchModelsBtn?.addEventListener('click', async () => {
+        const cur = customApiConfig();
+        if (!cur.endpoint) { setApiStatus('请先填写 API 地址。', true); return; }
+        fetchModelsBtn.disabled = true;
+        setApiStatus('正在拉取模型列表…');
+        try {
+            const models = await fetchCustomModels(cur);
+            const next = customApiConfig();
+            next.cachedModels = models;
+            if (!next.model && models.length) next.model = models[0];
+            s.customApi = normalizeCustomApiConfig(next);
+            save();
+            renderSetTab();
+            const msg = models.length ? `已拉取到 ${models.length} 个模型。` : '接口已返回，但模型列表为空，请手填模型名。';
+            panel?.querySelector('.sd-api-status') && (panel.querySelector('.sd-api-status').textContent = msg);
+            toast(msg, models.length ? 'success' : 'warning');
+        } catch (err) {
+            const msg = `拉取模型失败：${err?.message || err}`;
+            setApiStatus(msg, true);
+            toast(msg, 'error');
+        } finally {
+            if (fetchModelsBtn.isConnected) fetchModelsBtn.disabled = false;
+        }
+    });
+    const testApiBtn = host.querySelector('.sd-api-test');
+    testApiBtn?.addEventListener('click', async () => {
+        const cur = customApiConfig();
+        if (!cur.endpoint) { setApiStatus('请先填写 API 地址。', true); return; }
+        testApiBtn.disabled = true;
+        setApiStatus(cur.model ? '正在测试对话连接…' : '未填模型，正在测试拉取模型…');
+        try {
+            const result = await testCustomApiConnection(cur);
+            if (result.models?.length) {
+                const next = customApiConfig();
+                next.cachedModels = result.models;
+                s.customApi = normalizeCustomApiConfig(next);
+                save();
+                renderSetTab();
+                const statusEl = panel?.querySelector('.sd-api-status');
+                if (statusEl) statusEl.textContent = result.message;
+            } else {
+                setApiStatus(result.message, false);
+            }
+            toast(result.message, 'success');
+        } catch (err) {
+            const msg = `测试失败：${err?.message || err}`;
+            setApiStatus(msg, true);
+            toast(msg, 'error');
+        } finally {
+            if (testApiBtn.isConnected) testApiBtn.disabled = false;
+        }
+    });
+
     const wf = host.querySelector(t('oracle-worldinfo'));
     if (wf) {
         wf.value = ORACLE_WORLDINFO_MODES[s.oracleWorldInfo] ? s.oracleWorldInfo : 'char';
@@ -6173,11 +6448,16 @@ function renderSetTab() {
         const report = oracleCompatReport();
         compatNode.textContent = report.fatal
             ? `⚠ 不能工作：${report.missing.join('；')}`
-            : (report.ok ? '✓ 接口齐全（run / context / 全部可选能力都在）' : `可用，但缺：${report.missing.join('；')}`);
+            : (report.mode === 'custom'
+                ? `✓ 已启用独立 API（${customApiConfig().model}）${report.missing.length ? ` · 提示：${report.missing.join('；')}` : ''}`
+                : (report.ok ? '✓ 接口齐全（run / context / 全部可选能力都在）' : `可用，但缺：${report.missing.join('；')}`));
     }
     host.querySelector('.sd-check-oracle')?.addEventListener('click', () => {
         const report = oracleCompatReport();
-        toast(report.ok ? '故事神谕的接口齐全。' : (report.fatal ? '故事神谕的接口不可用，详见面板说明。' : '可用，但缺少部分可选能力。'), report.fatal ? 'error' : (report.ok ? 'success' : 'warning'));
+        const msg = report.mode === 'custom'
+            ? (report.fatal ? report.missing.join('；') : `独立 API 配置就绪（${customApiConfig().model}）。`)
+            : (report.ok ? '故事神谕的接口齐全。' : (report.fatal ? '故事神谕的接口不可用，详见面板说明。' : '可用，但缺少部分可选能力。'));
+        toast(msg, report.fatal ? 'error' : (report.ok ? 'success' : 'warning'));
         render();
     });
     host.querySelector('.sd-refresh-book')?.addEventListener('click', () => { void updateWorldInfoList().then(() => { render(); toast('世界书列表已刷新。', 'info'); }); });
@@ -7472,11 +7752,16 @@ async function askCoop(messages, signal) {
     signal.addEventListener('abort', cancel, { once: true });
     try {
         if (signal.aborted) throw Object.assign(new Error('CANCELLED'), {code:'CANCELLED'});
-        const api = oracleApi();
-        if (typeof api?.run !== 'function') throw new Error('请先启用故事神谕并配置模型连接');
-        const result = await api.run(messages.map(m => ({...m, content: substitute(m.content)})), {
+        if (usingCustomApi()) {
+            const cfg = customApiConfig();
+            if (!cfg.endpoint || !cfg.model) throw new Error('请先在「设定 → 模型连接」填写独立 API 地址和模型名');
+        } else if (typeof oracleApi()?.run !== 'function') {
+            throw new Error('请先启用故事神谕并配置模型连接，或在「设定 → 模型连接」切到独立 API');
+        }
+        const result = await runDirectorModel(messages.map(m => ({...m, content: substitute(m.content)})), {
             signal: genCtl?.signal,
             onDelta: full => { if (owner === genId) genChars = String(full || '').length; },
+            maxTokens: designMaxTokens(),
         });
         if (signal.aborted || owner !== genId || genAborted) throw Object.assign(new Error('CANCELLED'), {code:'CANCELLED'});
         return result;

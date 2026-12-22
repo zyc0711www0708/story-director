@@ -536,3 +536,9 @@ dialog.sd-dialog .sd-dialog-pin {
 @media(max-width:600px){#story-director-coop-panel{inset:12px 12px auto;max-height:calc(100dvh - 24px)}#story-director-coop-panel .sdc-body{max-height:calc(100dvh - 145px);padding:12px}#story-director-coop-panel nav button{white-space:nowrap}}
 
 #story-director-panel .sd-coop-only-control { display: flex; align-items: center; gap: 8px; padding: 10px; flex-wrap: wrap; }
+#story-director-panel .sd-custom-api-box { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed rgba(255, 255, 255, 0.16); }
+#story-director-panel .sd-custom-api-box[hidden] { display: none; }
+#story-director-panel .sd-api-inline { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+#story-director-panel .sd-field-grow { flex: 1 1 180px; min-width: 0; }
+#story-director-panel .sd-api-inline > .sd-btn { flex: none; margin-bottom: 1px; }
+#story-director-panel .sd-api-status { min-height: 1em; margin: 0; overflow-wrap: anywhere; }
