@@ -18,7 +18,7 @@ test('manifest.json version matches index.js VERSION constant', () => {
     const match = indexSrc.match(/const VERSION = '([^']+)';/);
     assert.ok(match, 'VERSION constant found in index.js');
     assert.equal(manifest.version, match[1]);
-    assert.equal(manifest.version, '0.49.5');
+    assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 });
 
 test('compareVersions handles patch, minor, major, leading v, and equal versions', () => {

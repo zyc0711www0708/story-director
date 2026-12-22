@@ -542,6 +542,66 @@ dialog.sd-dialog .sd-dialog-pin {
 #story-director-panel .sd-field-grow { flex: 1 1 180px; min-width: 0; }
 #story-director-panel .sd-api-inline > .sd-btn { flex: none; margin-bottom: 1px; }
 #story-director-panel .sd-api-status { min-height: 1em; margin: 0; overflow-wrap: anywhere; }
+#story-director-panel .sd-api-compact-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+#story-director-panel .sd-api-compact-text {
+    flex: 1 1 150px;
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+#story-director-panel .sd-api-compact-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+#story-director-panel .sd-api-mode-select {
+    font: inherit;
+    font-size: 12px;
+    padding: 4px 6px;
+    border-radius: 6px;
+}
+dialog.sd-api-dialog .sd-dialog-box {
+    width: min(520px, calc(100vw - 24px));
+    max-height: calc(100dvh - 32px);
+    display: flex;
+    flex-direction: column;
+}
+dialog.sd-api-dialog .sd-dialog-body {
+    overflow-y: auto;
+}
+dialog.sd-api-dialog .sd-api-section {
+    padding: 8px 0;
+    border-top: 1px dashed rgba(255, 255, 255, 0.14);
+}
+dialog.sd-api-dialog .sd-api-section:first-of-type {
+    border-top: none;
+    padding-top: 0;
+}
+dialog.sd-api-dialog .sd-api-inline {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+dialog.sd-api-dialog .sd-field-grow {
+    flex: 1 1 200px;
+    min-width: 0;
+}
+dialog.sd-api-dialog .sd-api-inline > .sd-btn {
+    flex: none;
+    margin-bottom: 8px;
+}
+dialog.sd-api-dialog .sd-api-btnrow {
+    align-items: center;
+    gap: 8px;
+    margin-top: 4px;
+}
 #story-director-bubble.sd-has-update::after {
     content: '';
     position: absolute;

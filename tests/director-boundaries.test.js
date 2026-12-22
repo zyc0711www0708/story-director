@@ -6,6 +6,7 @@ import {EventEmitter} from 'node:events';
 import * as model from '../model.js';
 import * as customApi from '../custom-api.js';
 import * as selfUpdate from '../self-update.js';
+import * as contextBudget from '../context-budget.js';
 import {createMessageRefreshQueue} from '../message-render.js';
 import {designTemplates} from '../coop/design-worldbook.js';
 
@@ -28,7 +29,7 @@ function fixture() {
     const api={getMvuData:()=>structuredClone(currentData()),replaceMvuData:async value=>{
         data.set(host.characterId+':'+host.name,structuredClone(value));
     }};
-    const c=vm.createContext({...model,...customApi,...selfUpdate,createMessageRefreshQueue,AbortController,URL,queueMicrotask,
+    const c=vm.createContext({...model,...customApi,...selfUpdate,...contextBudget,createMessageRefreshQueue,AbortController,URL,queueMicrotask,
         extension_settings:{},chat:host.chat,mvuApiFor:()=>api,
         console:{info:noop,debug:noop,warn:noop,error:noop},
         saveSettingsDebounced:noop,saveChatDebounced:noop,updateMessageBlock:noop,
