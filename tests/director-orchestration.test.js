@@ -35,6 +35,7 @@ function fixture(overrides = {}) {
         customApiConfig: () => customApi.normalizeCustomApiConfig(s.customApi),
         remoteUpdateState: { available: false, updating: false, latestVersion: '' },
         paintUpdateUi() {},
+        getCachedHostContextExtras: () => ({}),
         settings: () => s, rootOf: () => root, mainState: () => model.mainOf(root),
         chatKey: () => scope, aiMessageCount: () => 10,
         mvu: () => ({ getMvuData() {} }), mvuData: () => ({ stat_data: {} }), oracleApi: () => ({ run() {} }),

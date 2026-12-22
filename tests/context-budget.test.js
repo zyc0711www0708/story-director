@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    DEFAULT_HOST_CONTEXT_TOKENS,
     estimateTokens,
     stripThinkingForContext,
+    resolveHostContextLimit,
     resolveHostContextTokens,
     trimTextToTokenBudget,
     packRecentTurnsByTokens,
@@ -36,12 +38,45 @@ test('stripThinkingForContext removes thinking/control tags while keeping <game>
     assert.equal(stripThinkingForContext(reportOnly), '正文保留。');
 });
 
-test('resolveHostContextTokens prefers getMaxContextSize, then openai_max_context, ignoring stale 2048 default', () => {
-    assert.equal(resolveHostContextTokens({ getMaxContextSize: () => 200000, chatCompletionSettings: { openai_max_context: 100000 } }), 200000);
-    assert.equal(resolveHostContextTokens({ getMaxContextSize: () => 0, chatCompletionSettings: { openai_max_context: 256000 } }), 256000);
-    assert.equal(resolveHostContextTokens({ maxContext: 2048 }), 131072);
+test('resolveHostContextLimit follows priority order and falls back to 1M ignoring stale 2048 default', () => {
+    assert.equal(DEFAULT_HOST_CONTEXT_TOKENS, 1048576);
+    assert.deepEqual(
+        resolveHostContextLimit(
+            { getMaxContextSize: () => 200000, chatCompletionSettings: { openai_max_context: 100000 } },
+            { getMaxPromptTokens: () => 290000, getMaxContextTokens: () => 300000 },
+        ),
+        { tokens: 290000, source: 'ST getMaxPromptTokens' },
+    );
+    assert.deepEqual(
+        resolveHostContextLimit(
+            { getMaxContextSize: () => 200000 },
+            { getMaxContextTokens: () => 310000 },
+        ),
+        { tokens: 310000, source: 'ST getMaxContextTokens' },
+    );
+    assert.deepEqual(
+        resolveHostContextLimit({ getMaxContextSize: () => 200000, chatCompletionSettings: { openai_max_context: 100000 } }),
+        { tokens: 200000, source: 'ST getMaxContextSize' },
+    );
+    assert.deepEqual(
+        resolveHostContextLimit({ getMaxContextSize: () => 0, chatCompletionSettings: { openai_max_context: 256000 } }),
+        { tokens: 256000, source: 'ST openai_max_context' },
+    );
+    assert.deepEqual(
+        resolveHostContextLimit({ maxContext: 2048 }, { oaiSettings: { openai_max_context: 280000 } }),
+        { tokens: 280000, source: 'ST openai_max_context' },
+    );
+    assert.deepEqual(
+        resolveHostContextLimit({ maxContext: 2048 }, { doc: { getElementById: id => (id === 'openai_max_context' ? { value: '262144' } : null) } }),
+        { tokens: 262144, source: 'ST DOM #openai_max_context' },
+    );
+    assert.deepEqual(
+        resolveHostContextLimit({ maxContext: 2048 }, { doc: { getElementById: () => ({ value: '4096' }) } }),
+        { tokens: 1048576, source: '1M 默认兜底' },
+    );
+    assert.equal(resolveHostContextTokens({ maxContext: 2048 }), 1048576);
     assert.equal(resolveHostContextTokens({ maxContext: 65536 }), 65536);
-    assert.equal(resolveHostContextTokens(null), 131072);
+    assert.equal(resolveHostContextTokens(null), 1048576);
 });
 
 test('capWorldInfoText keeps full 120k worldbook in st mode when within token budget and supports manual 0=unlimited', () => {

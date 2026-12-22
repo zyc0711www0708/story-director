@@ -14,7 +14,7 @@ export const CONTEXT_BUDGET_MODES = {
     manual: { label: '手动指定字符上限（0 = 不限制）' },
 };
 
-export const DEFAULT_HOST_CONTEXT_TOKENS = 131072;
+export const DEFAULT_HOST_CONTEXT_TOKENS = 1048576;
 
 /** 快速估算混合中英文文本的 token 数。 */
 export function estimateTokens(text) {
@@ -46,23 +46,33 @@ export function stripThinkingForContext(text) {
     return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/** 解析酒馆当前生效的上下文 token 上限（避开文本补全模式遗留的 2048 旧滑块默认值）。 */
-export function resolveHostContextTokens(ctx) {
+/** 解析酒馆当前生效的上下文 token 上限及来源（避开文本补全模式遗留的 2048 旧滑块默认值）。 */
+export function resolveHostContextLimit(ctx, extras = {}) {
+    const pickPositive = (fn, source, min = 1) => {
+        try {
+            const v = Number(fn());
+            if (Number.isFinite(v) && v >= min) return { tokens: Math.round(v), source };
+        } catch { /* try next source */ }
+        return null;
+    };
+    const doc = extras?.doc ?? globalThis.document;
     const candidates = [
-        () => (typeof ctx?.getMaxContextSize === 'function' ? Number(ctx.getMaxContextSize()) : 0),
-        () => Number(ctx?.chatCompletionSettings?.openai_max_context),
-        () => {
-            const v = Number(ctx?.maxContext);
-            return v >= 8192 ? v : 0;
-        },
+        () => pickPositive(() => (typeof extras?.getMaxPromptTokens === 'function' ? extras.getMaxPromptTokens() : ctx?.getMaxPromptTokens?.()), 'ST getMaxPromptTokens'),
+        () => pickPositive(() => (typeof extras?.getMaxContextTokens === 'function' ? extras.getMaxContextTokens() : ctx?.getMaxContextTokens?.()), 'ST getMaxContextTokens'),
+        () => pickPositive(() => (typeof ctx?.getMaxContextSize === 'function' ? ctx.getMaxContextSize() : 0), 'ST getMaxContextSize'),
+        () => pickPositive(() => extras?.oaiSettings?.openai_max_context ?? ctx?.chatCompletionSettings?.openai_max_context ?? ctx?.oai_settings?.openai_max_context, 'ST openai_max_context'),
+        () => pickPositive(() => doc?.getElementById?.('openai_max_context')?.value, 'ST DOM #openai_max_context', 8192),
+        () => pickPositive(() => ctx?.maxContext, 'ST maxContext', 8192),
     ];
     for (const get of candidates) {
-        try {
-            const v = get();
-            if (Number.isFinite(v) && v > 0) return Math.round(v);
-        } catch { /* try next source */ }
+        const hit = get();
+        if (hit) return hit;
     }
-    return DEFAULT_HOST_CONTEXT_TOKENS;
+    return { tokens: DEFAULT_HOST_CONTEXT_TOKENS, source: '1M 默认兜底' };
+}
+
+export function resolveHostContextTokens(ctx, extras = {}) {
+    return resolveHostContextLimit(ctx, extras).tokens;
 }
 
 /** 按 token 上限截断文本；fromEnd=true 时优先保留末尾（最新内容）。 */

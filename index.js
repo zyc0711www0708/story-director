@@ -31,7 +31,7 @@ import {
 } from './self-update.js';
 import {
     CONTEXT_BUDGET_MODES, estimateTokens, stripThinkingForContext,
-    resolveHostContextTokens, trimTextToTokenBudget, packRecentTurnsByTokens, capWorldInfoText,
+    resolveHostContextLimit, resolveHostContextTokens, trimTextToTokenBudget, packRecentTurnsByTokens, capWorldInfoText,
 } from './context-budget.js';
 import { extension_settings } from '../../../extensions.js';
 import {
@@ -74,7 +74,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.6';
+const VERSION = '0.49.7';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -1759,9 +1759,28 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
         return 'unknown';
     }
     const exists = world_names.includes(PLUGIN_WORLD);
+    const ensureMountedIfDesired = () => {
+        const s = settings();
+        const shouldMount = mount === null
+            ? (!!s.autoMountBook && s.autoDirector !== false && !s.onlyCoop)
+            : !!mount;
+        if (!shouldMount || isGlobalBookEnabled(PLUGIN_WORLD)) return false;
+        setGlobalBook(PLUGIN_WORLD, true);
+        s.bookMountedBySwitch = false;
+        save();
+        return true;
+    };
 
     if (exists && ifMissing && !ifOlderVersion) {
-        if (notify) toastOnce(`book:exists:${PLUGIN_WORLD}`, `酒馆里已经有世界书「${PLUGIN_WORLD}」了，不用重新安装。`, 'info');
+        const mountedNow = ensureMountedIfDesired();
+        if (mountedNow && panel && !panel.hidden) render();
+        if (notify) {
+            if (mountedNow) {
+                toastOnce(`book:mounted:${PLUGIN_WORLD}`, `已将世界书「${PLUGIN_WORLD}」自动挂载到全局世界书。`, 'info');
+            } else {
+                toastOnce(`book:exists:${PLUGIN_WORLD}`, `酒馆里已经有世界书「${PLUGIN_WORLD}」了，不用重新安装。`, 'info');
+            }
+        }
         return 'exists';
     }
 
@@ -1775,7 +1794,14 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
         const bundled = String(data0.srVersion || '');
         const installed = await installedWorldbookVersion();
         const decision = worldbookUpdateDecision(bundled, installed);
-        if (decision === 'up-to-date') return 'up-to-date';
+        if (decision === 'up-to-date') {
+            const mountedNow = ensureMountedIfDesired();
+            if (mountedNow && panel && !panel.hidden) render();
+            if (mountedNow && notify) {
+                toastOnce(`book:mounted:${PLUGIN_WORLD}`, `已将世界书「${PLUGIN_WORLD}」自动挂载到全局世界书。`, 'info');
+            }
+            return 'up-to-date';
+        }
         if (decision === 'no-version') {
             console.debug('[故事导演] 自带世界书没有版本标记，跳过自动更新。');
             return 'no-version';
@@ -1790,6 +1816,7 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
             return 'failed';
         }
         try { await updateWorldInfoList(); } catch (error) { console.debug('[故事导演] 刷新世界书列表失败', error); }
+        const mountedNow = ensureMountedIfDesired();
         if (panel && !panel.hidden) render();
         // ★ 0.37.0：不备份了。旧版本要留档的话，仓库里一版一个 tag（见「关于」页的「版本与回退」）。
         console.info(`[故事导演] 自带世界书已更新：${installed || '(无版本)'} → ${bundled}（未留本地备份；要回退就装 v${installed || '?'} 那一版）`);
@@ -1797,6 +1824,7 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
             toastOnce(
                 `book:updated:${bundled}`,
                 `自带世界书「${PLUGIN_WORLD}」已更新到 ${bundled}` +
+                (mountedNow ? '，并自动挂载到全局世界书' : '') +
                 (installed ? `（没留备份 —— 想回到 v${installed} 就重装那一版的扩展包，见「关于」页）` : '') + '。',
                 'success',
             );
@@ -1818,14 +1846,16 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
         return 'failed';
     }
     try { await updateWorldInfoList(); } catch (error) { console.debug('[故事导演] 刷新世界书列表失败', error); }
-    const shouldMount = mount === null ? !!settings().autoMountBook : !!mount;
-    if (shouldMount) setGlobalBook(PLUGIN_WORLD, true);
+    const mountedNow = ensureMountedIfDesired();
+    const shouldMount = mount === null
+        ? (!!settings().autoMountBook && settings().autoDirector !== false && !settings().onlyCoop)
+        : !!mount;
     if (panel && !panel.hidden) render();
     if (notify) {
         toastOnce(
             `book:installed:${String(data.srVersion || '')}`,
             `已从插件包装好世界书「${PLUGIN_WORLD}」（${Object.keys(data.entries).length} 条）` +
-            (shouldMount ? '，并挂载到全局世界书。' : '。到「设定」页可以手动挂载。'),
+            ((mountedNow || (shouldMount && isGlobalBookEnabled(PLUGIN_WORLD))) ? '，并挂载到全局世界书。' : '。到「设定」页可以手动挂载。'),
             'success',
         );
     }
@@ -2073,7 +2103,7 @@ function renderDiagnostics(text = null, contract = null) {
                 ? `模型通道：独立 API（${customApiConfig().model || '未填模型'} · ${customApiConfig().viaBackend ? '后端转发' : '浏览器直连'}）`
                 : `神谕接口：${(() => { const r = oracleCompatReport(); return r.fatal ? `不可用（${r.missing[0] || '未知'}）` : (r.ok ? '齐全' : `缺 ${r.missing.length} 项可选能力`); })()}`,
             lastContextStats
-                ? `上次上下文：世界书 ${lastContextStats.wiChars} 字(≈${lastContextStats.wiTokens} tok${lastContextStats.wiTruncated ? ',已裁' : ''}) · 对话 ${lastContextStats.transcriptChars} 字(≈${lastContextStats.transcriptTokens} tok${lastContextStats.transcriptTruncated ? ',已裁' : ''}) · 酒馆上限 ${lastContextStats.hostTokens} tok`
+                ? `上次上下文：世界书 ${lastContextStats.wiChars} 字(≈${lastContextStats.wiTokens} tok${lastContextStats.wiTruncated ? ',已裁' : ''}) · 对话 ${lastContextStats.transcriptChars} 字(≈${lastContextStats.transcriptTokens} tok${lastContextStats.transcriptTruncated ? ',已裁' : ''}) · 酒馆上限 ${lastContextStats.hostTokens} tok（${lastContextStats.hostSource || '自动'}）`
                 : '',
             `导演：${s.autoDirector ? '自动推进中' : '已暂停'}`,
             `本聊天切片：${s.chatSliceKey || '未就绪'}`,
@@ -2388,13 +2418,38 @@ function focusedStateBlock(task, { replacingEpic = false } = {}) {
 }
 
 let lastContextStats = null;
+let hostContextExtrasCache = null;
+let hostContextExtrasLoaded = false;
+
+function getCachedHostContextExtras() {
+    return hostContextExtrasCache || {};
+}
+
+async function loadHostContextExtras() {
+    if (hostContextExtrasLoaded) return getCachedHostContextExtras();
+    hostContextExtrasLoaded = true;
+    const extras = {};
+    try {
+        const scriptMod = await import('../../../../script.js');
+        if (typeof scriptMod?.getMaxPromptTokens === 'function') extras.getMaxPromptTokens = scriptMod.getMaxPromptTokens;
+        if (typeof scriptMod?.getMaxContextTokens === 'function') extras.getMaxContextTokens = scriptMod.getMaxContextTokens;
+    } catch { /* optional on older ST or VM tests */ }
+    try {
+        const oaiMod = await import('../../../openai.js');
+        if (oaiMod?.oai_settings && typeof oaiMod.oai_settings === 'object') extras.oaiSettings = oaiMod.oai_settings;
+    } catch { /* optional on older ST or VM tests */ }
+    hostContextExtrasCache = extras;
+    return extras;
+}
 
 async function collectContextBlocks(task = 'chapter', taskOpts = {}) {
     const s = settings();
     const blocks = [];
     const hostCtx = globalThis.window?.SillyTavern?.getContext?.() || null;
     const budgetMode = s.contextBudgetMode === 'manual' ? 'manual' : 'st';
-    const hostTokens = resolveHostContextTokens(hostCtx);
+    const hostExtras = await loadHostContextExtras();
+    const hostLimit = resolveHostContextLimit(hostCtx, hostExtras);
+    const hostTokens = hostLimit.tokens;
     const outputReserve = designMaxTokens();
     const systemReserve = 4096;
     const availableContextTokens = Math.max(4096, hostTokens - outputReserve - systemReserve);
@@ -2434,7 +2489,7 @@ async function collectContextBlocks(task = 'chapter', taskOpts = {}) {
                     const wiCap = capWorldInfoText(body, {
                         mode: budgetMode,
                         manualLimit: toNumber(s.worldInfoLimit, 0),
-                        maxTokens: budgetMode === 'st' ? Math.floor(availableContextTokens * 0.75) : 0,
+                        maxTokens: budgetMode === 'st' ? availableContextTokens : 0,
                     });
                     wiChars = wiCap.chars;
                     wiTokens = wiCap.tokens;
@@ -2455,7 +2510,7 @@ async function collectContextBlocks(task = 'chapter', taskOpts = {}) {
         try {
             const api = window.StoryOracleAPI?.context;
             const ctx = api?.getContext?.() || hostCtx;
-            const remainingForTranscript = Math.max(2048, availableContextTokens - wiTokens);
+            const remainingForTranscript = Math.max(4096, availableContextTokens - wiTokens);
             const manualTranscriptLimit = Math.max(0, Math.round(toNumber(s.transcriptLimit, 12000)));
             let packed = null;
 
@@ -2506,6 +2561,7 @@ async function collectContextBlocks(task = 'chapter', taskOpts = {}) {
     lastContextStats = {
         mode: budgetMode,
         hostTokens,
+        hostSource: hostLimit.source,
         wiChars,
         wiTokens,
         wiTruncated,
@@ -2787,6 +2843,8 @@ const COMMON_RULES = [
     '  那正是取消读者正在等的场面的写法；变局要与它**并存、或在之后**。',
     '- **不许用巧合「救场」**：别为了让角色脱困，就降下一个刚好解围的意外 —— 结果不好也是该有的走向，**不要替角色偷偷改掉它**。',
     '- **以角色卡与世界书为准**，不要替它们另立规则；只设计**走向**，不写台词、不写露骨描写。',
+    '- **防全知与信息边界（严格区分隐藏实情与表面暴露）**：每个出场的角色或势力，只能依据自己亲眼见过、通过可靠渠道得知、或 {{user}} 表面暴露出来的信息（公开身份、外露气息／战力、已传开的战绩）做判断；{{user}} 刻意隐藏的真实实力、未公开的手段与物件、无目击者的私下经历，不知情的角色**绝不知道**——严禁 NPC 凭空读心、未卜先知、莫名针对未暴露的秘密，也不许没见过出手就凭空忌惮其隐藏修为。',
+    '- **实力位阶与动机自洽（严禁「蚂蚁挑衅大象」）**：结合每个角色**实际掌握的信息**与双方实力／地位层级推演动机。已知晓 {{user}} 真实或公开高位阶实力的角色，必须符合趋利避害的常理，严禁违背实力差距安排低阶炮灰主动找死挑衅；若 {{user}} 处于实力或地位压制，主线与推进应优先转向同级／更高级势力的博弈、利益交换、合作拉拢、信息差、幕后布局、探索收获或关系推进。只看得到表面暴露信息的角色，也只按其看到的表面层次与自身利益做出合乎常理的反应，不得为了凑冲突而硬造无脑找茬的降智炮灰。',
     '- **不要制式化**：相邻两次不许是一个形状（反例：「遇见一个新的人 → 他交代一件事 → 去那个地方办掉」）。',
     '  自问：**这一次和上一次，除了换名字，还有什么不一样？** 答不上来就重想。',
     '',
@@ -2947,7 +3005,7 @@ function buildChapterSystemPrompt({ regenerate = false, rejected = null, remaini
         '⚠ **交稿前的合理性自检（必须做，不是可选）**：',
         '把你想好的每一拍，拿**最近对话里的实际处境**过一遍 —— 时间（此刻是白天还是深夜、事情进行到哪一步）、',
         '地点（他们现在在哪、能不能在这里发生）、在场的人（谁在场、谁不在、谁现在不可能出现）、',
-        '关系与情绪状态（刚翻过脸的人不会并肩坐着喝茶）。然后：',
+        '关系与情绪状态（刚翻过脸的人不会并肩坐着喝茶）、信息边界与实力位阶（每个出场的角色凭什么知道这件事？他看到的是 {{user}} 表面暴露的那一层，还是把未公开的隐藏实力／秘密当成他已经知道了？以他的认知和实力层级，做出这个举动合不合常理、会不会变成无脑炮灰或蚂蚁挑衅大象？）。然后：',
         '- 有**走不通**的拍 → **现在就换掉或挪个场合**（保持那一拍要达成的结果不变），不要原样交出去指望正文模型自己扛；',
         '- 换了之后要**重新排一遍顺序**，保证因果仍然接得上（这一拍之所以能发生，是因为上一拍留下了什么）；',
         '- **不许**为了让某一拍成立而硬加新角色 / 新地点 / 新势力 / 新前史；',
@@ -3149,7 +3207,7 @@ function buildEpicSystemPrompt({ mode = 'establish', diverged = '', tone = '', c
         ...TONE_GUARD,
         `章表一次提供整部 ${perEpic} 章，一条对应一章；内部写法按「篇章 · 章内容」字段规则执行。`,
         '⚠ **这一部是一个「有归宿」的完整大故事，不是一串越来越大的事件。**',
-        '- **先定下那个贯通的矛盾**：这一部从头到尾在争什么？它**不是**每章同一件事加码，而是在四章各自的事里慢慢露出来。',
+        '- **先定下这一部的主轴张力**：这一部从头到尾围绕什么展开（可以是争夺、布局、探索、利益交换、局势演变或关系推进，不必强行每部都塞敌对反派或低级冲突）？它**不是**每章同一件事加码，而是在各章各自的事里慢慢露出来。',
         '- **必须有归宿**：最后一章收束到一个具体结果（解决了 / 没解决但付出了代价 / 他变成了不一样的人），不是「更大的事又要来了」。',
         '- **讲完就该换新的一部**：别为了永远写下去而故意不收束。',
         '',
@@ -6357,7 +6415,7 @@ function renderSetTab() {
     const apiCfg = customApiConfig();
     const activeProfile = apiCfg.profiles.find(p => p.id === apiCfg.activeProfileId) || null;
     const budgetMode = s.contextBudgetMode === 'manual' ? 'manual' : 'st';
-    const hostTokens = resolveHostContextTokens(globalThis.window?.SillyTavern?.getContext?.());
+    const hostLimit = resolveHostContextLimit(globalThis.window?.SillyTavern?.getContext?.(), getCachedHostContextExtras());
     const t = (name) => `[name="${name}"]`;
     const apiSummary = apiCfg.mode === 'custom'
         ? `${activeProfile ? `配置「${activeProfile.name}」 · ` : ''}${apiCfg.model || '未填模型'} · ${apiCfg.viaBackend ? '后端转发' : '浏览器直连'}`
@@ -6436,7 +6494,7 @@ function renderSetTab() {
                 ${Object.entries(CONTEXT_BUDGET_MODES).map(([key, item]) => `<option value="${key}">${esc(item.label)}</option>`).join('')}
             </select></label>
             <p class="sd-note">${budgetMode === 'st'
-                ? `已开启<b>跟随酒馆 token 预算</b>（当前检测到上限约 <b>${hostTokens}</b> tokens）：命中的世界书全量带入（不再硬砍 4 万），剩余预算从最新楼层往前装满并自动剥离 <code>&lt;think_nya~&gt;</code> 思维链。`
+                ? `已开启<b>跟随酒馆 token 预算</b>（当前检测到上限约 <b>${hostLimit.tokens}</b> tokens，${esc(hostLimit.source)}）：命中的世界书全量带入（不再硬砍 4 万），剩余预算从最新楼层往前装满并自动剥离 <code>&lt;think_nya~&gt;</code> 思维链。`
                 : '手动字符模式：填 <b>0</b> 表示不限制。'}</p>
             <div class="sd-row" ${budgetMode === 'manual' ? '' : 'hidden'}>
                 <label class="sd-field"><span>世界书上限（字符，0 = 不限）</span><input name="worldinfo-limit" type="number" min="0" max="1000000" step="1000"></label>
