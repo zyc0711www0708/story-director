@@ -26,6 +26,9 @@ import {
     normalizeCustomApiConfig, upsertApiProfile, applyApiProfile, deleteApiProfile,
     fetchCustomModels, runCustomApi, testCustomApiConnection,
 } from './custom-api.js';
+import {
+    UPDATE_REPO, UPDATE_BRANCH, detectInstalledFolder, checkForUpdate, runSelfUpdate,
+} from './self-update.js';
 import { extension_settings } from '../../../extensions.js';
 import {
     eventSource, event_types, saveSettingsDebounced, saveSettings,
@@ -67,7 +70,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.4';
+const VERSION = '0.49.5';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -341,6 +344,7 @@ const DEFAULT = {
     injectInterludes: true,
     injectContract: true,
     injectSelfCheck: true,
+    autoCheckUpdate: true,
     customApi: normalizeCustomApiConfig(),
     /**
      * 强制「不安排 {{user}} 的行为」。**默认必须开着**：
@@ -5660,6 +5664,12 @@ function renderAboutTab() {
         <div class="sd-card">
             <div class="sd-card-head"><span class="sd-card-title">版本与回退</span>
                 <span class="sd-chip">${esc(bundledWorldVersionLabel())}</span></div>
+            <p class="sd-note">当前版本：<b>v${esc(VERSION)}</b>（追踪 <code>${esc(UPDATE_REPO)}@${esc(UPDATE_BRANCH)}</code>）</p>
+            <p class="sd-note sd-about-update-status"></p>
+            <div class="sd-row">
+                <button type="button" class="sd-btn sd-check-update-btn">检查分支更新</button>
+                <button type="button" class="sd-btn sd-do-update-btn"${remoteUpdateState.available ? '' : ' hidden'}>${remoteUpdateState.updating ? '正在更新…' : `一键更新${remoteUpdateState.latestVersion ? ` v${esc(remoteUpdateState.latestVersion)}` : ''}`}</button>
+            </div>
             <p class="sd-note"><b>不留本地备份</b>：更新世界书不再多塞一本「更新前备份」——
             <b>每一版的扩展包就是那一版世界书的存档</b>。</p>
             <div class="sd-row">
@@ -5669,6 +5679,9 @@ function renderAboutTab() {
             </div>
             <p class="sd-note sd-dim">不再留本地备份；回退就在 Tags 里选一版重装。</p>
         </div>`;
+    host.querySelector('.sd-check-update-btn')?.addEventListener('click', () => { void performRemoteUpdateCheck({ manual: true }); });
+    host.querySelector('.sd-do-update-btn')?.addEventListener('click', () => { void performDirectSelfUpdate(); });
+    paintUpdateUi();
 }
 
 
@@ -6183,13 +6196,19 @@ function renderSetTab() {
             <p class="sd-note">面板按钮与自动生成走的是 <code>StoryOracleAPI.run()</code>——<b>裸模型调用、不会自带上下文</b>，所以插件自己把世界书、近期对话与当前变量拼给它。要让它自己读设定，就在神谕窗口用「故事导演」模式聊。</p>
         </div>
         <div class="sd-card">
-            <div class="sd-card-head"><span class="sd-card-title">外观</span></div>
+            <div class="sd-card-head"><span class="sd-card-title">外观与更新</span></div>
             <label class="sd-switch"><input name="show-bubble" type="checkbox"> 显示悬浮窗入口</label>
             <p class="sd-note">关闭后隐藏悬浮球，仍可从扩展菜单中的「故事导演」打开面板。</p>
             <div class="sd-row">
                 <label class="sd-field"><span>悬浮球大小（px）</span><input name="bubble-size" type="number" min="28" max="120" step="1"></label>
                 <label class="sd-field"><span>自定义图标（留空＝自带）</span><input name="bubble-icon" placeholder="https://… 或 icon.svg"></label>
             </div>
+            <label class="sd-switch"><input name="auto-check-update" type="checkbox"> <b>自动检查分支更新</b>（检测到新版本时弹窗提醒，点一下直接更新）</label>
+            <div class="sd-row">
+                <button type="button" class="sd-btn sd-set-check-update">立即检查更新</button>
+                <button type="button" class="sd-btn sd-set-do-update"${remoteUpdateState.available ? '' : ' hidden'}>${remoteUpdateState.updating ? '正在更新…' : `一键更新${remoteUpdateState.latestVersion ? ` v${esc(remoteUpdateState.latestVersion)}` : ''}`}</button>
+            </div>
+            <p class="sd-note sd-set-update-status"></p>
         </div>`;
 
     const bind = (name, key, kind = 'check') => {
@@ -6256,6 +6275,10 @@ function renderSetTab() {
     bind('show-bubble', 'showBubble');
     bind('bubble-size', 'bubbleSize', 'value');
     bind('bubble-icon', 'bubbleIcon', 'value');
+    bind('auto-check-update', 'autoCheckUpdate');
+    host.querySelector('.sd-set-check-update')?.addEventListener('click', () => { void performRemoteUpdateCheck({ manual: true }); });
+    host.querySelector('.sd-set-do-update')?.addEventListener('click', () => { void performDirectSelfUpdate(); });
+    paintUpdateUi();
 
     const apiStatusNode = host.querySelector('.sd-api-status');
     const setApiStatus = (msg, isError = false) => {
@@ -7681,6 +7704,7 @@ function makePanel() {
         </nav>
         <div class="sd-body">
             <div class="sd-powerbar"></div>
+            <div class="sd-updatebar" hidden></div>
             <div class="sd-busybar" hidden></div>
             <section class="sd-page sd-now-tab" data-tab="now"></section>
             <section class="sd-page sd-epic-tab" data-tab="epic" hidden></section>
@@ -7888,6 +7912,181 @@ async function saveChatBeforeReload() {
         || chatKey() !== origin || snapshot() !== expected) throw new Error('聊天尚未完整保存，暂不刷新');
 }
 
+const remoteUpdateState = {
+    checked: false,
+    checking: false,
+    updating: false,
+    available: false,
+    latestVersion: '',
+    source: '',
+    dismissedVersion: '',
+    error: '',
+    autoCheckScheduled: false,
+    cancelReloadTimer: null,
+};
+
+function removeUpdatePopup() {
+    document.getElementById('story-director-update-popup')?.remove?.();
+}
+
+function updateStatusSummary() {
+    if (remoteUpdateState.updating) return '正在拉取最新扩展代码，请稍候…';
+    if (remoteUpdateState.checking) return `正在检查 ${UPDATE_REPO}@${UPDATE_BRANCH}…`;
+    if (remoteUpdateState.available) {
+        return `发现新版本 v${remoteUpdateState.latestVersion}（当前 v${VERSION}），点击即可直接更新。`;
+    }
+    if (remoteUpdateState.error) return `检查失败：${remoteUpdateState.error}`;
+    if (remoteUpdateState.checked) return `当前已是最新版本（v${VERSION}）。`;
+    return `追踪分支：${UPDATE_REPO}@${UPDATE_BRANCH}（当前 v${VERSION}）`;
+}
+
+function paintUpdateUi() {
+    if (bubble) bubble.classList.toggle('sd-has-update', !!remoteUpdateState.available);
+    const bar = panel?.querySelector('.sd-updatebar');
+    if (bar) {
+        bar.hidden = !remoteUpdateState.available;
+        if (remoteUpdateState.available) {
+            bar.innerHTML = `
+                <span class="sd-updatebar-text">发现新版本 <b>v${esc(remoteUpdateState.latestVersion)}</b>（当前 v${esc(VERSION)}）</span>
+                <button type="button" class="sd-btn sd-updatebar-go"${remoteUpdateState.updating ? ' disabled' : ''}>${remoteUpdateState.updating ? '正在更新…' : '立即更新'}</button>
+                <button type="button" class="sd-btn sd-updatebar-hide"${remoteUpdateState.updating ? ' disabled' : ''}>稍后</button>`;
+            bar.querySelector('.sd-updatebar-go')?.addEventListener('click', () => { void performDirectSelfUpdate(); });
+            bar.querySelector('.sd-updatebar-hide')?.addEventListener('click', () => {
+                remoteUpdateState.dismissedVersion = remoteUpdateState.latestVersion;
+                removeUpdatePopup();
+                bar.hidden = true;
+            });
+        } else {
+            bar.innerHTML = '';
+        }
+    }
+    const summary = updateStatusSummary();
+    for (const sel of ['.sd-set-update-status', '.sd-about-update-status']) {
+        const node = panel?.querySelector(sel);
+        if (node) node.textContent = summary;
+    }
+    for (const sel of ['.sd-set-do-update', '.sd-do-update-btn']) {
+        const btn = panel?.querySelector(sel);
+        if (!btn) continue;
+        btn.hidden = !remoteUpdateState.available;
+        btn.disabled = !!remoteUpdateState.updating;
+        btn.textContent = remoteUpdateState.updating
+            ? '正在更新…'
+            : `一键更新${remoteUpdateState.latestVersion ? ` v${remoteUpdateState.latestVersion}` : ''}`;
+    }
+}
+
+function showUpdatePopup(latestVersion) {
+    if (!document.body || !latestVersion) return;
+    removeUpdatePopup();
+    const popup = document.createElement('div');
+    popup.id = 'story-director-update-popup';
+    popup.innerHTML = `
+        <div class="sd-upd-title">故事导演发现新版本 v${esc(latestVersion)}</div>
+        <div class="sd-upd-sub">当前 v${esc(VERSION)} · 来源 ${esc(UPDATE_REPO)}@${esc(UPDATE_BRANCH)}</div>
+        <div class="sd-upd-actions">
+            <button type="button" class="sd-btn sd-upd-now"${remoteUpdateState.updating ? ' disabled' : ''}>${remoteUpdateState.updating ? '正在更新…' : '立即更新'}</button>
+            <button type="button" class="sd-btn sd-upd-later">稍后再说</button>
+        </div>`;
+    popup.querySelector('.sd-upd-now')?.addEventListener('click', () => { void performDirectSelfUpdate(); });
+    popup.querySelector('.sd-upd-later')?.addEventListener('click', () => {
+        remoteUpdateState.dismissedVersion = latestVersion;
+        removeUpdatePopup();
+    });
+    document.body.appendChild(popup);
+}
+
+async function performRemoteUpdateCheck({ manual = false } = {}) {
+    if (remoteUpdateState.checking) return;
+    remoteUpdateState.checking = true;
+    remoteUpdateState.error = '';
+    paintUpdateUi();
+    try {
+        const res = await checkForUpdate({ currentVersion: VERSION });
+        remoteUpdateState.checked = true;
+        remoteUpdateState.latestVersion = res.latestVersion;
+        remoteUpdateState.source = res.source;
+        remoteUpdateState.available = res.available;
+        if (res.available) {
+            if (manual || remoteUpdateState.dismissedVersion !== res.latestVersion) {
+                showUpdatePopup(res.latestVersion);
+            }
+            if (manual) toast(`发现新版本 v${res.latestVersion}（当前 v${VERSION}），可直接点击「立即更新」。`, 'info');
+        } else if (manual) {
+            removeUpdatePopup();
+            toast(`当前已是最新版本（v${VERSION}）。`, 'success');
+        }
+    } catch (err) {
+        const msg = err?.message || String(err);
+        remoteUpdateState.error = msg;
+        if (manual) toast(`检查更新失败：${msg}`, 'warning');
+        else console.debug('[故事导演] 自动检查分支更新失败（稍后可手动重试）', err);
+    } finally {
+        remoteUpdateState.checking = false;
+        paintUpdateUi();
+    }
+}
+
+async function performDirectSelfUpdate() {
+    if (remoteUpdateState.updating) return;
+    remoteUpdateState.updating = true;
+    paintUpdateUi();
+    const popupBtn = document.querySelector('#story-director-update-popup .sd-upd-now');
+    if (popupBtn) { popupBtn.disabled = true; popupBtn.textContent = '正在更新…'; }
+    try {
+        const result = await runSelfUpdate({ folderName: detectInstalledFolder(import.meta.url, ID) });
+        if (result.isUpToDate) {
+            remoteUpdateState.available = false;
+            removeUpdatePopup();
+            toast('本地扩展已经是最新代码。', 'info');
+            return;
+        }
+        remoteUpdateState.available = false;
+        remoteUpdateState.dismissedVersion = '';
+        removeUpdatePopup();
+        const isIdle = !isGenerating() && !storyGenerating && !coop?.job && !coop?.store?.pending
+            && !document.querySelector('#send_textarea')?.value
+            && !document.querySelector('.edit_textarea,.reasoning_edit_textarea');
+        if (isIdle) {
+            if (remoteUpdateState.cancelReloadTimer) clearTimeout(remoteUpdateState.cancelReloadTimer);
+            remoteUpdateState.cancelReloadTimer = window.setTimeout(() => { window.location.reload(); }, 3000);
+            if (window.toastr?.success) {
+                window.toastr.success('更新完成，3 秒后自动刷新页面生效（点此取消自动刷新）。', '故事导演 · 更新', {
+                    timeOut: 3000,
+                    extendedTimeOut: 0,
+                    tapToDismiss: true,
+                    onclick: () => {
+                        if (remoteUpdateState.cancelReloadTimer) {
+                            clearTimeout(remoteUpdateState.cancelReloadTimer);
+                            remoteUpdateState.cancelReloadTimer = null;
+                        }
+                        toast('已取消自动刷新，新版本将在下次刷新页面后生效。', 'info');
+                    },
+                });
+            } else {
+                toast('更新完成，3 秒后自动刷新页面生效。', 'success');
+            }
+        } else {
+            updateReloader.request();
+        }
+    } catch (err) {
+        const msg = err?.message || String(err);
+        toast(`一键更新失败：${msg}`, 'error');
+        if (popupBtn && popupBtn.isConnected) { popupBtn.disabled = false; popupBtn.textContent = '立即更新'; }
+    } finally {
+        remoteUpdateState.updating = false;
+        paintUpdateUi();
+    }
+}
+
+function scheduleAutoUpdateCheck() {
+    if (remoteUpdateState.autoCheckScheduled || settings().autoCheckUpdate === false) return;
+    remoteUpdateState.autoCheckScheduled = true;
+    window.setTimeout(() => {
+        if (settings().autoCheckUpdate !== false) void performRemoteUpdateCheck({ manual: false });
+    }, 3500);
+}
+
 let appReady = false;
 const updateReloader = createUpdateReloader({
     version: VERSION,
@@ -7917,7 +8116,7 @@ const updateReloader = createUpdateReloader({
     onError: error => console.debug('[故事导演] 自动刷新暂缓，稍后重试', error),
 });
 export function onStoryDirectorUpdate() { updateReloader.request(); }
-eventSource.on(event_types.APP_READY, () => { appReady = true; void updateReloader.check(); });
+eventSource.on(event_types.APP_READY, () => { appReady = true; void updateReloader.check(); scheduleAutoUpdateCheck(); });
 window.addEventListener('focus', () => { void updateReloader.check(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void updateReloader.check(); });
 

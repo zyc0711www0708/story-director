@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import * as model from '../model.js';
 import * as customApi from '../custom-api.js';
+import * as selfUpdate from '../self-update.js';
 
 const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const { NS, EPIC, EP, INTERLUDE, IL, MAIN_TITLE, MAIN_BEATS, MAIN_CLOSED, KEY_BEAT, KEY_BEAT_DONE, KEY_CHAPTER_DONE, KEY_READY } = model;
@@ -29,8 +30,10 @@ function fixture(overrides = {}) {
     let scope = 'chat', generated = true;
     const root = { [NS]: s.story };
     const context = vm.createContext({
-        ...model, ...customApi, console: { info() {}, debug() {} }, coop: null, panel: null,
+        ...model, ...customApi, ...selfUpdate, console: { info() {}, debug() {} }, coop: null, panel: null,
         customApiConfig: () => customApi.normalizeCustomApiConfig(s.customApi),
+        remoteUpdateState: { available: false, updating: false, latestVersion: '' },
+        paintUpdateUi() {},
         settings: () => s, rootOf: () => root, mainState: () => model.mainOf(root),
         chatKey: () => scope, aiMessageCount: () => 10,
         mvu: () => ({ getMvuData() {} }), mvuData: () => ({ stat_data: {} }), oracleApi: () => ({ run() {} }),
