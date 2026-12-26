@@ -38,7 +38,7 @@ function fixture(overrides = {}) {
         getCachedHostContextExtras: () => ({}),
         settings: () => s, rootOf: () => root, mainState: () => model.mainOf(root),
         chatKey: () => scope, aiMessageCount: () => 10,
-        mvu: () => ({ getMvuData() {} }), mvuData: () => ({ stat_data: {} }), oracleApi: () => ({ run() {} }),
+        mvu: () => ({ getMvuData() {} }), mvuData: () => ({ stat_data: {} }), oracleApi: () => ({ run() {} }), canRunDirectorModel: () => true,
         patchMain: async fields => { Object.assign(main, fields); },
         patchInterlude: async fields => { Object.assign(s.story[INTERLUDE], fields); },
         patchEpic: async fields => { Object.assign(epic, fields); },

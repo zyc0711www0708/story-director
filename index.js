@@ -74,7 +74,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.7';
+const VERSION = '0.49.8';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -166,6 +166,8 @@ const BEAT_MIN = 3;
  * 这条是给那种情形兜底的；真正治本的是正文模型按契约回报。
  */
 const FOCUS_STALE_REPLIES = 2;
+/** 同一拍连续卡住（或反复报缺铺垫）达到多少轮后，自动按当前最新剧情重排剩余拍。 */
+const STALE_AUTO_REPLAN_REPLIES = 3;
 
 /**
  * ★ 合理性审查的升级梯（见 handleBeatReview / model.js 的 `reviewLadder`）。
@@ -2045,7 +2047,7 @@ function syncMainInjection() {
         const main = mainOf(root);
         const mainBeats = beatsOf(main);
         const mainBeat = currentBeat(main);
-        const chapterClosing = strengthenOutline && currentMode() === 'main'
+        const chapterClosing = currentMode() === 'main'
             && mainBeats.length > 0 && mainBeat > mainBeats.length;
         const mainContract = !s.onlyCoop && s.injectContract
             ? substitute(renderContractSection({
@@ -2179,6 +2181,65 @@ function stripStatusEcho(messageId, { harvest = true } = {}) {
  *
  * @returns {boolean} 这一楼有没有报出一档有效结论
  */
+function isInsideMarkdownCode(source, index) {
+    const before = source.slice(0, index);
+    const fences = before.match(/^\s*(?:```|~~~)/gm);
+    if (fences && fences.length % 2 === 1) return true;
+    const line = before.slice(before.lastIndexOf('\n') + 1);
+    const inline = line.match(/`/g);
+    return !!inline && inline.length % 2 === 1;
+}
+
+function findInnermostTagSpans(source, tag) {
+    const re = new RegExp(`<(\\/?)${tag}\\s*>`, 'gi');
+    const stack = [];
+    const spans = [];
+    let match;
+    while ((match = re.exec(source)) !== null) {
+        if (isInsideMarkdownCode(source, match.index)) continue;
+        const isClose = match[1] === '/';
+        if (!isClose) {
+            stack.push({ start: match.index, innerStart: match.index + match[0].length });
+        } else if (stack.length) {
+            const open = stack.pop();
+            spans.push({
+                start: open.start,
+                end: match.index + match[0].length,
+                inner: source.slice(open.innerStart, match.index),
+            });
+        }
+    }
+    return spans.sort((a, b) => a.start - b.start);
+}
+
+function findCommentReviewSpans(source, tag) {
+    const re = new RegExp(`<!--\\s*${tag}\\s*([\\s\\S]*?)-->`, 'gi');
+    const spans = [];
+    let match;
+    while ((match = re.exec(source)) !== null) {
+        if (isInsideMarkdownCode(source, match.index)) continue;
+        spans.push({
+            start: match.index,
+            end: match.index + match[0].length,
+            inner: match[1] ?? '',
+        });
+    }
+    return spans;
+}
+
+function stripSpans(source, spans) {
+    if (!spans.length) return source;
+    const sorted = [...spans].sort((a, b) => b.start - a.start);
+    let out = source;
+    let lastStart = Infinity;
+    for (const span of sorted) {
+        if (span.end > lastStart) continue;
+        out = out.slice(0, span.start) + out.slice(span.end);
+        lastStart = span.start;
+    }
+    return out;
+}
+
 function harvestReviewTag(messageId) {
     try {
         const msg = chat?.[messageId];
@@ -2187,24 +2248,26 @@ function harvestReviewTag(messageId) {
         const hasSelfCheck = before.includes(SELF_CHECK_TAG);
         if (!hasSelfCheck && !before.includes(REVIEW_TAG) && !before.includes(REVIEW_NOTE_TAG)) return false;
 
-        // ★ 0.38.6：**两种写法都认**。用户那一楼它写成了 HTML 注释
-        //   （`<!-- 故事导演自检 … -->`）—— 旧代码只认 `<故事导演自检>…`，于是那一轮的结论**根本没读到**，
-        //   该按住的没按住，而注释还留在正文里被读者看见。模型不听话是常态，插件得两头接住。
-        const selfMatch = before.match(new RegExp(
-            `<${SELF_CHECK_TAG}>([\\s\\S]*?)<\\/${SELF_CHECK_TAG}>` + `|<!--\\s*${SELF_CHECK_TAG}\\s*([\\s\\S]*?)-->`, 'i'));
-        const selfBlock = selfMatch ? (selfMatch[1] ?? selfMatch[2] ?? '') : '';
+        // ★ 0.38.6 + 0.49.8：两种写法都认（标签式 + 注释式），且跳过 Markdown 反引号/代码块，
+        //   采用栈式最内层配对，避免思考块里提到 `<故事导演自检>` 标签名时一路吞掉后续内容。
+        const selfSpans = findInnermostTagSpans(before, SELF_CHECK_TAG);
+        const commentSelfSpans = findCommentReviewSpans(before, SELF_CHECK_TAG);
+        const allSelfSpans = [...selfSpans, ...commentSelfSpans].sort((a, b) => a.start - b.start);
+        const selfBlock = allSelfSpans.length ? allSelfSpans.at(-1).inner : '';
         const fullThinking = String(selfBlock || '').replace(/\s+/g, ' ').trim();
         const thinking = fullThinking.slice(0, 300);
-        // 结论：自检块里最后那行「③ 结论：…」为准；读不出来再退回旧标签。
+        // 结论：自检块里最后那行「结论：…」为准；优先识别拒绝/否定同义词，再退回旧标签。
         let state = '';
         if (fullThinking) {
             const tail = [...fullThinking.matchAll(/结论\s*[:：]/g)].at(-1);
             const where = tail ? fullThinking.slice(tail.index + tail[0].length) : fullThinking;
-            state = REVIEW_STATES.find((item) => where.includes(item)) || '';
+            state = normalizeReviewState(where);
         }
-        const legacyVerdict = (before.match(new RegExp(`<${REVIEW_TAG}>([\\s\\S]*?)<\\/${REVIEW_TAG}>`, 'i')) || [])[1];
-        const legacyNote = (before.match(new RegExp(`<${REVIEW_NOTE_TAG}>([\\s\\S]*?)<\\/${REVIEW_NOTE_TAG}>`, 'i')) || [])[1];
-        if (!REVIEW_STATES.includes(state)) state = String(legacyVerdict || '').trim();
+        const reviewSpans = findInnermostTagSpans(before, REVIEW_TAG);
+        const reviewNoteSpans = findInnermostTagSpans(before, REVIEW_NOTE_TAG);
+        const legacyVerdict = reviewSpans.length ? reviewSpans.at(-1).inner : '';
+        const legacyNote = reviewNoteSpans.length ? reviewNoteSpans.at(-1).inner : '';
+        if (!REVIEW_STATES.includes(state)) state = normalizeReviewState(legacyVerdict);
         const known = REVIEW_STATES.includes(state);
 
         const s = settings();
@@ -2240,31 +2303,30 @@ function harvestReviewTag(messageId) {
             }
         }
 
-        // 剥掉：整块（含闭合）先削，再从**残留标签**起处理。
-        let cleaned = before
-            .replace(new RegExp(`<${SELF_CHECK_TAG}>[\\s\\S]*?<\\/${SELF_CHECK_TAG}>`, 'gi'), '')
-            // ★ 0.38.6：注释式那一份也要整块削掉。⚠ 只削**我们自己那条** ——
-            //   卡片预设里本来就有 `<!-- begin_of_Subtext_think -->` 这类注释，不能一并误伤。
-            .replace(new RegExp(`<!--\\s*${SELF_CHECK_TAG}[\\s\\S]*?-->`, 'gi'), '')
-            .replace(new RegExp(`<${REVIEW_TAG}>[\\s\\S]*?<\\/${REVIEW_TAG}>`, 'gi'), '')
-            .replace(new RegExp(`<${REVIEW_NOTE_TAG}>[\\s\\S]*?<\\/${REVIEW_NOTE_TAG}>`, 'gi'), '');
-        // ★ 0.38.5：自检块搬到了**回复最开头**（用户点破的：写在正文后面等于事后补签 ——
-        //   正文都生成完了，判断还有什么用）。于是「没闭合就从这儿全砍」这条老纪律**不能照用**：
-        //   块在开头时那样会把整篇正文连坐吃掉。改成按位置判断：
-        //     · 标签后面还有**正文开头标志**（`### 正文` / `<content>` / `<game>`）或已有思考块闭合标签（`</think_nya~>` / `</report_nya~>`）→ 砍到那个标志为止（思考块闭合与正文完整留下）；
-        //     · 没有标志、但标签在**前半段**（块在开头）→ 砍到第一个空行（块与正文之间那道缝）；
-        //     · 其余（块在末尾，或认不出来）→ 照旧全砍：标签之后本来就不该有正文。
-        //   ★ 0.38.6：残留检测也认注释式写法（`<!-- 故事导演自检` 没闭合）。
+        // 剥掉：先删所有真实成对块（跳过反引号与代码块），再谨慎处理残留未闭合标签。
+        const hadPairedSelfCheck = allSelfSpans.length > 0;
+        let cleaned = stripSpans(before, [...allSelfSpans, ...reviewSpans, ...reviewNoteSpans]);
         for (const tag of [SELF_CHECK_TAG, REVIEW_TAG, REVIEW_NOTE_TAG]) {
-            const stray = cleaned.search(new RegExp(`<\\/?${tag}|<!--\\s*${tag}`, 'i'));
-            if (stray < 0) continue;
-            const rest = cleaned.slice(stray);
-            const storyAt = rest.search(/###\s*正文|<content\b|<game\b|<\/(?:think_nya|report_nya)~?>/i);
-            if (storyAt > 0) cleaned = cleaned.slice(0, stray) + rest.slice(storyAt);
-            else if (stray < cleaned.length * 0.5) {
-                const gap = rest.search(/\n\s*\n/);
-                cleaned = gap >= 0 ? cleaned.slice(0, stray) + rest.slice(gap) : cleaned.slice(0, stray);
-            } else cleaned = cleaned.slice(0, stray);
+            const strayRe = new RegExp(`<\\/?${tag}|<!--\\s*${tag}`, 'gi');
+            let match;
+            while ((match = strayRe.exec(cleaned)) !== null) {
+                const stray = match.index;
+                if (isInsideMarkdownCode(cleaned, stray)) continue;
+                const rest = cleaned.slice(stray);
+                // 已经删掉了成对自检块时，思考/正文中顺口提及的标签名（非注释、非明显块头）不要误砍后续内容。
+                if (tag === SELF_CHECK_TAG && hadPairedSelfCheck && !match[0].startsWith('<!--')) {
+                    const afterTag = rest.slice(match[0].length).replace(/^>\s*/, '');
+                    const looksLikeBlockHeader = /^\s*(?:\n|①|当前拍锚点|结论\s*[:：])/.test(afterTag);
+                    if (!looksLikeBlockHeader) continue;
+                }
+                const storyAt = rest.search(/###\s*正文|<content\b|<game\b|<\/(?:think_nya|report_nya)~?>/i);
+                if (storyAt > 0) cleaned = cleaned.slice(0, stray) + rest.slice(storyAt);
+                else if (stray < cleaned.length * 0.5) {
+                    const gap = rest.search(/\n\s*\n/);
+                    cleaned = gap >= 0 ? cleaned.slice(0, stray) + rest.slice(gap) : cleaned.slice(0, stray);
+                } else cleaned = cleaned.slice(0, stray);
+                strayRe.lastIndex = stray;
+            }
         }
         cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trimEnd();
         if (cleaned !== before) {
@@ -3696,6 +3758,14 @@ function usingCustomApi() {
     return customApiConfig().mode === 'custom';
 }
 
+function canRunDirectorModel() {
+    if (usingCustomApi()) {
+        const cfg = customApiConfig();
+        return Boolean(cfg.endpoint && cfg.model);
+    }
+    return typeof oracleApi()?.run === 'function';
+}
+
 async function runDirectorModel(messages, { signal, onDelta, maxTokens } = {}) {
     if (usingCustomApi()) {
         return runCustomApi(customApiConfig(), messages, { signal, onDelta, maxTokens });
@@ -4661,8 +4731,8 @@ async function handleBeatReview({ live = null } = {}) {
     const fromReply = s.run.reviewFromReply;
     const fresh = fromReply && fromReply.chapterId === chapterId && fromReply.state ? fromReply : null;
     const noteFromReply = fresh ? String(fresh.note || '') : '';
-    if (fresh) { s.run.reviewFromReply = null; save(); }
-    const state = fresh ? fresh.state : reviewStateOf(main);
+    let state = fresh ? fresh.state : reviewStateOf(main);
+    let escalatedNote = '';
     // 新的章 → 审查额度重新算（由 chapterId 判定，不看章名 —— 章名会变、也会重名）
     if (s.run.reviewStrikesFor !== chapterId) {
         s.run.reviewStrikesFor = chapterId;
@@ -4672,6 +4742,7 @@ async function handleBeatReview({ live = null } = {}) {
         s.run.beatNote = '';
     }
     if (state === REVIEW_PASS) {
+        if (fresh) { s.run.reviewFromReply = null; save(); }
         // ⚠ **不清零审查额度**：原则是「同一章累计三次」，中间夹一次通过不该把前两次抹掉
         //   （以前这里一通过就清零，于是永远攒不满 3 次 —— 梯子形同虚设）。
         //   只把节流基准清掉，让下一次信号不必等。
@@ -4685,38 +4756,48 @@ async function handleBeatReview({ live = null } = {}) {
     //   `调整`   = 它已经按当前趋势把这一拍的**执行方式**改了（目的不变）→ 回它一句边界，继续推进；
     //   `缺铺垫` = 这一步还缺一个来由 → **把这一拍按住**，并在下一轮注入里要求它先补上（用户提的「缓插」）。
     //   两者都**不动计划、不计入打回阶梯**（阶梯只数 `驳回`）。
+    const count = aiMessageCount();
     const action = reviewAction(state);
     if (action.kind === 'lite') {
-        const note = noteFromReply || reviewNoteOf(main);
-        await patchMain({ [KEY_REVIEW]: REVIEW_PASS, [KEY_REVIEW_NOTE]: '' }, { live });
-        clearReviewInLive(live);
-        if (action.note === 'setup') {
-            s.run.setupNote = note || '这一步还缺一个来由（谁为什么会这么做 / 局面为什么会突然变成这样）';
-            s.run.beatNote = '';
-            save();
-            toast('正文模型报「这一拍还缺一步铺垫」—— 先按住它，让它补完再演。', 'info');
-            console.info(`[故事导演] 缺铺垫：这一拍按住，要求下一轮先补 —— ${s.run.setupNote}`);
+        const since = Math.round(toNumber(s.run.focusBeatSince, 0));
+        const staleRounds = since ? count - since : 0;
+        // 同一拍连续卡满 STALE_AUTO_REPLAN_REPLIES 轮还报「缺铺垫」，直接升级为驳回重排，避免永远按死在旧地点。
+        if (action.note === 'setup' && staleRounds >= STALE_AUTO_REPLAN_REPLIES) {
+            state = REVIEW_REJECT;
+            escalatedNote = `同一拍连续 ${staleRounds} 轮停滞或反复报缺铺垫，自动按最新剧情重排`;
         } else {
-            s.run.setupNote = '';
-            s.run.beatNote = note ? `你改成了：${note}` : '你按当前趋势调整了这一拍的执行';
-            save();
-            toast('正文模型按当前趋势微调了这一拍的执行（不重排、不花神谕）。', 'info');
-            console.info(`[故事导演] 微调：${s.run.beatNote}`);
+            if (fresh) { s.run.reviewFromReply = null; save(); }
+            const note = noteFromReply || reviewNoteOf(main);
+            await patchMain({ [KEY_REVIEW]: REVIEW_PASS, [KEY_REVIEW_NOTE]: '' }, { live });
+            clearReviewInLive(live);
+            if (action.note === 'setup') {
+                s.run.setupNote = note || '这一步还缺一个来由（谁为什么会这么做 / 局面为什么会突然变成这样）';
+                s.run.beatNote = '';
+                save();
+                toast('正文模型报「这一拍还缺一步铺垫」—— 先按住它，让它补完再演。', 'info');
+                console.info(`[故事导演] 缺铺垫：这一拍按住，要求下一轮先补 —— ${s.run.setupNote}`);
+            } else {
+                s.run.setupNote = '';
+                s.run.beatNote = note ? `你改成了：${note}` : '你按当前趋势调整了这一拍的执行';
+                save();
+                toast('正文模型按当前趋势微调了这一拍的执行（不重排、不花神谕）。', 'info');
+                console.info(`[故事导演] 微调：${s.run.beatNote}`);
+            }
+            if (!panel?.hidden) render();
+            return action.hold;         // 缺铺垫：本轮就停在这儿（把这一拍按住）
         }
-        if (!panel?.hidden) render();
-        return action.hold;         // 缺铺垫：本轮就停在这儿（把这一拍按住）
     }
 
     // 节流：两次重设计之间至少隔 redesignGap 轮（否则模型连着报两次就把调用全烧在这上面）
     const gap = Math.max(0, Math.round(toNumber(s.redesignGap, 3)));
-    const count = aiMessageCount();
     const lastAt = Math.round(toNumber(s.run.redesignAt, 0));
     if (lastAt && count - lastAt < gap) {
-        // 还不够间隔：结论留着不清，下一轮再看（这样不会把信号吃掉）
+        // 还不够间隔：结论留着不清（包括 reviewFromReply），下一轮再看（这样不会把信号吃掉）
         return false;
     }
 
-    const note = noteFromReply || reviewNoteOf(main);
+    const note = escalatedNote || noteFromReply || reviewNoteOf(main);
+    if (fresh) { s.run.reviewFromReply = null; save(); }
     // 复位结论，免得下一轮又照它重设计一次
     await patchMain({ [KEY_REVIEW]: REVIEW_PASS, [KEY_REVIEW_NOTE]: '' }, { live });
     clearReviewInLive(live);
@@ -4802,8 +4883,8 @@ function firstChapterBlocker({ live = null } = {}) {
     //   （它是模型回报进度、也是插件写 token 的地方），不能拿插件里的 story 判断。
     if (!isPlainObject((live && live.stat_data) || mvuData()?.stat_data)) return { key: 'no-namespace', text: '这个聊天还没有 MVU 变量：先和角色聊一句' };
     if (!s.autoDirector) return { key: 'director-off', text: '「总开关」是关着的 —— 点面板顶上的 ⏻ 打开，或点下面的「设计下一章」手动开' };
-    if (typeof oracleApi()?.run !== 'function') {
-        return { key: 'no-oracle', text: '读不到「故事神谕」的模型连接 —— 确认故事神谕已安装并启用（版本要 1.21 以上，且它的 Hook API 没被关掉）' };
+    if (!canRunDirectorModel()) {
+        return { key: 'no-oracle', text: usingCustomApi() ? '独立 API 未配置完整 —— 请在「设定 → 模型连接」填写 API 地址和模型名' : '读不到「故事神谕」的模型连接 —— 确认故事神谕已安装并启用（或在「设定 → 模型连接」切到独立 API）' };
     }
     // ★ 0.32.1：先回答「上一次为什么失败」—— 不然用户只会看到「正在定篇章」而一直等。
     const lastError = rt.lastError;
@@ -4934,7 +5015,7 @@ async function evaluateDirector({ live = null, reply } = {}) {
                 && epicChapter(epicOf(rootOf(live))) > 0
                 && rt.closedChapter && rt.auditedFor !== rt.closedChapter
                 && !isPending(`epic:${chatKey()}`) && !blockedByCooldown(s, count, rt)
-                && typeof oracleApi()?.run === 'function') {
+                && canRunDirectorModel()) {
                 rt.auditedFor = rt.closedChapter;
                 markPending(`epic:${chatKey()}`);
                 markGenerated(rt, count);
@@ -4999,7 +5080,7 @@ async function evaluateDirector({ live = null, reply } = {}) {
             const wantsBack = truthy(chapter[IL.ready]) || allPlayed;
             const ilKey = `间章:${String(unwrap(chapter[IL.title]) ?? '').trim()}`;
             if (wantsBack && rt.closedChapter !== ilKey) {
-                if (typeof oracleApi()?.run !== 'function' || !s.autoDirector) return;
+                if (!canRunDirectorModel() || !s.autoDirector) return;
                 if (blockedByCooldown(s, count, rt)) return;
                 rt.aftermathAt = count;
                 markBeatTurn(rt, count);
@@ -5056,7 +5137,7 @@ async function evaluateDirector({ live = null, reply } = {}) {
         //     ③ **失败次数超限就放行** —— 定篇章只是「让剧情不平淡」的手段，
         //        它自己失败了不该让整个插件停摆（以前正是这样卡在「未开篇」）。
         const EPIC_GIVE_UP = 3;
-        if (s.autoDirector && s.autoEpic && typeof oracleApi()?.run === 'function') {
+        if (s.autoDirector && s.autoEpic && canRunDirectorModel()) {
             const epic = epicOf(rootOf(live));
             const pendingEpic = isPending(`epic:${chatKey()}`);
             const tries = Math.round(toNumber(rt.epicTries, 0));
@@ -5202,6 +5283,40 @@ async function evaluateDirector({ live = null, reply } = {}) {
             return;
         }
 
+        // ★ 0.49.8：同一拍连续卡住 >= STALE_AUTO_REPLAN_REPLIES 轮仍未落地（跨时间/换地点/剧情转向），
+        //   自动按最新对话重排剩下的拍，不再死等旧剧情。
+        if (s.autoDirector && s.autoRedesign && canRunDirectorModel() && beat <= total && !mainLanded && !truthy(main[KEY_BEAT_DONE])) {
+            const since = Math.round(toNumber(rt.focusBeatSince, 0));
+            const staleRounds = since ? count - since : 0;
+            const gap = Math.max(0, Math.round(toNumber(s.redesignGap, 3)));
+            const lastAt = Math.round(toNumber(rt.redesignAt, 0));
+            if (staleRounds >= STALE_AUTO_REPLAN_REPLIES && (!lastAt || count - lastAt >= gap) && !storyGenerating) {
+                const played = Math.max(0, beat - 1);
+                rt.redesignAt = count;
+                rt.focusBeatSince = count;
+                rt.focusStale = '';
+                rt.setupNote = '';
+                rt.beatNote = '';
+                save();
+                toast(`第 ${beat} 拍已连续 ${staleRounds} 轮未能落地（可能已跨时间/换地点或剧情转向），正在按当前最新剧情重排剩下的拍…`, 'warning');
+                console.info(`[故事导演] 卡拍自动脱困：第 ${beat} 拍连续 ${staleRounds} 轮未落地，自动重排剩余拍（保留已演的 ${played} 拍）。`);
+                void generateChapter({
+                    quiet: true,
+                    regenerate: true,
+                    force: true,
+                    keep: played,
+                    rejected: {
+                        state: REVIEW_REJECT,
+                        note: `第 ${beat} 拍已连续 ${staleRounds} 轮未能落地，原安排与当前时间/地点/走势脱节`,
+                        scrap: true,
+                        badBeats: beatsOf(main).slice(played),
+                        reason: `第 ${beat} 拍已连续 ${staleRounds} 轮未能落地。请先以最近对话里的最新时间、地点、在场人物与关系为准，放弃与现状脱节的旧安排，重排剩余的拍（已演的前 ${played} 拍不动）。`,
+                    },
+                });
+                return;
+            }
+        }
+
         // ★ 0.38.0：**插件不认的 `本拍已落` 一律收回来**（用户报的「回复一次之后一直会本拍已落」）。
         //
         //   真事故的现场（方舟那个聊天）：插件还没排拍，模型却写了一次 `本拍已落 = true`；
@@ -5237,7 +5352,7 @@ async function evaluateDirector({ live = null, reply } = {}) {
             if (span < chapterGap) return;                     // 先留出「余波」
             // ⚠ 这里**不再看 autoCooldown**：收尾是剧情已经发生的事实，不该被「刚生成过支线 / 插曲」
             //   这种无关的节流推迟（以前正是它让「拍演完却不换章」）。冷却要在收尾之后才生效。
-            if (typeof oracleApi()?.run !== 'function') return;
+            if (!canRunDirectorModel()) return;
             rt.aftermathAt = count;
             markBeatTurn(rt, count);
             markGenerated(rt, count);
@@ -5289,7 +5404,7 @@ async function evaluateDirector({ live = null, reply } = {}) {
         //   c. **跨线冷却 autoCooldown**：任意两次自动生成之间都要隔够几轮 —— 没有它，支线与插曲
         //      会在同一个心跳里各发一次，一轮多烧两次调用，页面上还同时冒出两条新线。
         // 另外支线与插曲在一轮里**最多补一条**（用 generated 互斥），绝不并发。
-        if (typeof oracleApi()?.run !== 'function') return;
+        if (!canRunDirectorModel()) return;
         const warmFrom = Math.round(toNumber(rt.aftermathAt, 0)) || opened;
         if (warmFrom && count - warmFrom < threadWarmup) return;
         let generated = false;
@@ -5700,6 +5815,7 @@ function bindDirectorSignals() {
         if (settings().onlyCoop) return;
         const reply = updates.get(variables) || captureDirectorReply();
         if (!isCurrentDirectorReply(reply)) return;
+        try { harvestReviewTag(reply.id); } catch { /* ignore */ }
         window.setTimeout(() => { if (isCurrentDirectorReply(reply)) stripStatusEcho(reply.id); }, 200);
         const live = variables && isPlainObject(variables.stat_data) ? variables : null;
         if (live && settings().enabled) void ensureNamespace({ live });
@@ -5974,7 +6090,7 @@ function renderNowTab() {
                 ${busyChip()}
                 ${statusChip(!!s.autoDirector, s.autoDirector ? '总开关：开' : '总开关：关')}
                 ${statusChip(!!mvu(), mvu() ? 'MVU 就绪' : 'MVU 未加载')}
-                ${statusChip(typeof oracleApi()?.run === 'function', typeof oracleApi()?.run === 'function' ? '神谕可用' : '神谕不可用')}
+                ${statusChip(canRunDirectorModel(), usingCustomApi() ? (canRunDirectorModel() ? '独立 API 可用' : '独立 API 未配全') : (canRunDirectorModel() ? '神谕可用' : '神谕不可用'))}
                 ${statusChip(isGlobalBookEnabled(PLUGIN_WORLD), isGlobalBookEnabled(PLUGIN_WORLD) ? '世界书已挂载' : '世界书未挂载')}
                 ${strikes > 0 ? statusChip(false, `这一章第 ${strikes}/${STRIKES_BEFORE_EPIC} 次被报不合适${epicRewrote ? '（已改过篇章）' : ''}`) : ''}
             </div>
@@ -7028,8 +7144,8 @@ async function clearStory() {
 async function forceOpenStory() {
     const s = settings();
     const origin = chatKey();
-    if (typeof oracleApi()?.run !== 'function') {
-        toast('读不到「故事神谕」的模型连接 —— 先确认故事神谕已安装并启用。', 'error');
+    if (!canRunDirectorModel()) {
+        toast(usingCustomApi() ? '独立 API 未配置完整 —— 请先在「设定 → 模型连接」填写 API 地址和模型名。' : '读不到「故事神谕」的模型连接 —— 先确认故事神谕已安装并启用（或切到独立 API）。', 'error');
         return;
     }
     if (!mvu()?.getMvuData) { toast('MVU 没加载。', 'error'); return; }

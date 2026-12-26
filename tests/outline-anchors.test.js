@@ -71,18 +71,23 @@ test('outline strengthening adds a read-only anchor and preflight check without 
         assert.ok(!renderContractSection({...options,anchor:'不该出现的主线锚点'}).join('\n').includes('不该出现的主线锚点'));
 });
 
-test('closing contract exists only for strengthened main chapters after the last beat',()=>{
+test('closing contract activates for both normal and strengthened main chapters after the last beat',()=>{
     const normal=renderContractSection({beat:'',landingBy:'extra'}).join('\n');
     const strengthenedButNotClosing=renderContractSection({beat:'',landingBy:'extra',strengthenOutline:true}).join('\n');
-    const closing=renderContractSection({beat:'',landingBy:'extra',strengthenOutline:true,chapterClosing:true}).join('\n');
-    assert.equal(strengthenedButNotClosing,normal,'enabling strengthening alone must not change the legacy no-beat guard');
+    const normalClosing=renderContractSection({beat:'',landingBy:'extra',chapterClosing:true}).join('\n');
+    const strengthenedClosing=renderContractSection({beat:'',landingBy:'extra',strengthenOutline:true,chapterClosing:true}).join('\n');
+    assert.equal(strengthenedButNotClosing,normal,'enabling strengthening alone must not change the no-beat guard before beats exist');
     assert.ok(normal.includes('不要写任何 `故事导演.*` 回报'));
     assert.ok(!normal.includes('章目标达成'));
-    assert.ok(closing.includes('大纲遵循强化｜本章收尾阶段'));
-    assert.ok(closing.includes('章目标达成'));
-    assert.ok(closing.includes('可进下一章'));
-    assert.ok(closing.includes('下一轮仍可补报'));
-    assert.ok(!closing.includes('不要写任何 `故事导演.*` 回报'));
+    assert.ok(normalClosing.includes('主线｜本章收尾阶段'));
+    assert.ok(normalClosing.includes('不要再写 `本拍已落`'));
+    assert.ok(normalClosing.includes('章目标达成'));
+    assert.ok(normalClosing.includes('可进下一章'));
+    assert.ok(normalClosing.includes('下一轮仍可补报'));
+    assert.ok(!normalClosing.includes('不要写任何 `故事导演.*` 回报'));
+    assert.ok(strengthenedClosing.includes('大纲遵循强化｜本章收尾阶段'));
+    assert.ok(strengthenedClosing.includes('章目标达成'));
+    assert.ok(strengthenedClosing.includes('可进下一章'));
 });
 
 test('outline receipts require the current anchor, result stage, completion and visible evidence',()=>{

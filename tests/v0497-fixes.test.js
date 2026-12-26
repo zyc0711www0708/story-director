@@ -89,9 +89,8 @@ function makeVmFixture({ worldNames = ['故事导演'], selected = [], installed
     return { run, mountCalls, selectedBooks };
 }
 
-test('v0.49.7 version is synchronized across manifest, index.js, and bundled worldbook', () => {
-    assert.equal(manifest.version, '0.49.7');
-    assert.match(source, /const VERSION = '0\.49\.7';/);
+test('version is synchronized across manifest and index.js and worldbook is >= 0.49.7', () => {
+    assert.match(source, new RegExp(`const VERSION = '${manifest.version.replaceAll('.', '\\.')}';`));
     assert.equal(bundledBook.srVersion, '0.49.7');
 });
 

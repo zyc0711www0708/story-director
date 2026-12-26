@@ -58,6 +58,17 @@ export const REVIEW_REJECT = '驳回';
 /** ★ 这一拍**能演、但缺一步因**：谁为什么会这么做 / 这个局面为什么会突然变成这样。 */
 export const REVIEW_SETUP = '缺铺垫';
 export const REVIEW_STATES = [REVIEW_PASS, REVIEW_ADJUST, REVIEW_REJECT, REVIEW_SETUP];
+/** 将自检结论或旧审查标签文本归一化为四档状态；优先识别拒绝/否定语义，避免「不通过」误判为「通过」。 */
+export function normalizeReviewState(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (REVIEW_STATES.includes(s)) return s;
+  if (/(?:驳回|不通过|未通过|不成立|无法执行|已过时|已失效|过期|作废|需重排|需要重排|重新设计|跳过本拍|跳过)/.test(s)) return REVIEW_REJECT;
+  if (/(?:缺铺垫|缺少铺垫|需补铺垫|补铺垫)/.test(s)) return REVIEW_SETUP;
+  if (/(?:调整|微调)/.test(s)) return REVIEW_ADJUST;
+  if (/(?:通过|成立|可行)/.test(s)) return REVIEW_PASS;
+  return '';
+}
 /** 同一个位置连续被退回几次就停手，免得两个模型互相顶牛。 */
 export const REVIEW_MAX_RETRY = 3;
 
@@ -1395,15 +1406,15 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
   if (!beat) {
     // 强化模式下，最后一拍推进到 total + 1 之后仍需要给变量写入方一条明确的“收尾契约”。
     // 只在调用方确认 chapterClosing 时开放这两个字段；未开篇 / 普通模式继续走原来的空拍保护逻辑。
-    if (!inInterlude && strengthenOutline === true && chapterClosing === true) {
+    if (!inInterlude && chapterClosing === true) {
       return [
-        '【大纲遵循强化｜本章收尾阶段】',
+        strengthenOutline === true ? '【大纲遵循强化｜本章收尾阶段】' : '【主线｜本章收尾阶段】',
         '这一章的拍已经全部演完。不要再写 `本拍已落`；现在只判断本章是否真正收束。',
         `　· 章目标已经在正文中实际达成 → \`_.set('${PATH.main}.${KEY_CHAPTER_DONE}', true);\``,
         `　· 当前场景已经自然收尾、适合开新的一章 → \`_.set('${PATH.main}.${KEY_READY}', true);\``,
         byExtra
-          ? '　· 这两个收尾字段由额外变量模型根据最终正文回填；讲故事的人不要把命令写进可见正文。'
-          : '　· 只在事实成立时写上述收尾字段；不要为了换章而提前盖章。',
+          ? '　· 这两个收尾字段由额外变量模型根据最终正文回填（使用 `_.set` 或当前卡片的 JSONPatch 格式均可）；讲故事的人不要把命令写进可见正文。'
+          : '　· 只在事实成立时写上述收尾字段（使用 `_.set` 或当前卡片的 JSONPatch 格式均可）；不要为了换章而提前盖章。',
         '　· 如果还没收干净，就继续写余波；下一轮仍可补报这两个收尾字段，不会因为“没有下一拍”而失去回报通道。',
       ];
     }
@@ -1483,7 +1494,7 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
       `⑥ 结论：${REVIEW_PASS}</${SELF_CHECK_TAG}>`,
       '```',
       '　· **当前拍锚点必须原样引用**；它用于确认你正在处理正确的拍，不是一张“落拍授权票”。',
-      `　· 缺来由、需要 {{user}} 先决定时 → 结论写“${REVIEW_SETUP}”；当前拍在现状下根本站不住时 → 写“${REVIEW_REJECT}”。`,
+      `　· 缺来由、需要 {{user}} 先决定时 → 结论写“${REVIEW_SETUP}”；**一旦剧情已跨时间、切换地点、关键人物不在场或当前拍前提已经过期失效，必须直接写“${REVIEW_REJECT}”**（不要写“${REVIEW_SETUP}”或“${REVIEW_ADJUST}”硬撑在旧地点）。`,
       `　· 只是需要换一种自然的执行方式、但锚点结果不变 → 可以写“${REVIEW_ADJUST}”。`,
       '　· **正文写完后是否落拍，以最终正文的世界状态回报为准**；前置自检不会因为缺“完成证据”而否决已经发生的事实。',
       '　· **{{user}} 的言行优先**：场面被带到别处时就按实际情况写，不要为了追锚点替 {{user}} 做决定。',
@@ -1514,7 +1525,7 @@ export function renderContractSection({ banUserAction = true, mode = 'main', bea
       `　　\`${REVIEW_SETUP}\` → **只演到缺的那一步之前**：缺来由就先把来由补出来，`
         + '该等 {{user}} 就只把条件 / 问题 / 局面递到他面前 —— **别替他做、别把这一拍演完**（这一轮也不报落拍）；',
       `　　\`${REVIEW_REJECT}\` → **这一拍先不要演**：把场面落在它之前的处境上，让别的部分自然往前走`
-        + `（要成立就得硬加设定、或者它已经不可能了，就报这一档 —— 插件会请神谕重排剩下的拍）。`,
+        + `（**一旦剧情已跨时间、切换地点、关键人物不在场、或当前拍前提已过期失效，必须直接写 \`结论：${REVIEW_REJECT}\`**，让插件按最新剧情重排剩下的拍，不要写 \`${REVIEW_SETUP}\` 或 \`${REVIEW_ADJUST}\` 硬撑在旧地点）。`,
       '　· **报档很便宜**（`调整` / `缺铺垫` 不重排、不花一次神谕调用）—— 别为了省事硬演，也别先写完再补一句结论。',
       `　· 结论写在自检块**最后一行**（以 \`结论：\` 开头）；用完整成对的 \`<${SELF_CHECK_TAG}>...</${SELF_CHECK_TAG}>\`，`
         + '**不要**写成 `<!-- -->` 注释（插件读不到，而且读者会看到）。',
