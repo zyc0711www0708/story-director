@@ -2537,3 +2537,92 @@ export function transportErrorOf(error) {
   const hit = text.match(/network request failed|failed to fetch|fetch failed|networkerror|econn[a-z]*|etimedout|timed?\s*out|socket hang ?up|connection (reset|closed|refused)|broken pipe|dns|undici/i);
   return hit ? hit[0] : '';
 }
+
+/** 剧情日期向前跨越达到该天数时，视为大跨度时间跳跃，自动收尾旧支线并重开新章。 */
+export const TIME_JUMP_DAYS = 3;
+/** 同一拍连续卡住（或反复报缺铺垫）达到多少轮后，自动脱困重排。 */
+export const STALE_AUTO_REPLAN_REPLIES = 3;
+
+function toValidStoryDate(year, month, day) {
+  const y = Number(year), m = Number(month), d = Number(day);
+  if (!Number.isInteger(y) || y < 1000 || y > 9999) return null;
+  if (!Number.isInteger(m) || m < 1 || m > 12) return null;
+  if (!Number.isInteger(d) || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  const p = (n) => String(n).padStart(2, '0');
+  return { dayNumber: Math.floor(dt.getTime() / 86400000), label: `${y}-${p(m)}-${p(d)}` };
+}
+
+function parseDateFromText(text, { allowBareNumeric = false } = {}) {
+  const s = String(text ?? '');
+  if (!s) return null;
+  const cjk = s.match(/(\d{4})\s*年\s*[|｜·/\-\s]*(\d{1,2})\s*月\s*[|｜·/\-\s]*(\d{1,2})\s*日/);
+  if (cjk) return toValidStoryDate(cjk[1], cjk[2], cjk[3]);
+  const brackets = s.matchAll(/[【\[]([^】\]]{4,120})[】\]]/g);
+  for (const b of brackets) {
+    const num = b[1].match(/(\d{4})\s*[\/\-]\s*(\d{1,2})\s*[\/\-]\s*(\d{1,2})/);
+    if (num) {
+      const parsed = toValidStoryDate(num[1], num[2], num[3]);
+      if (parsed) return parsed;
+    }
+  }
+  if (allowBareNumeric) {
+    const num = s.match(/(\d{4})\s*[\/\-]\s*(\d{1,2})\s*[\/\-]\s*(\d{1,2})/);
+    if (num) return toValidStoryDate(num[1], num[2], num[3]);
+  }
+  return null;
+}
+
+/**
+ * 从最新回复可见头部或 MVU stat_data 中提取当前剧情日期（忽略思考块里的历史年份）。
+ * @returns {{dayNumber: number, label: string} | null}
+ */
+export function extractStoryDate(replyText = '', statData = null) {
+  const raw = String(replyText ?? '');
+  if (raw) {
+    const stripped = raw
+      .replace(/<(think_nya|report_nya|think|thinking|thought|reasoning|reflection|cot)~?(?:\s[^>]*)?>[\s\S]*?<\/\1~?\s*>/gi, '')
+      .replace(/<story_director_status\b[^>]*>[\s\S]*?<\/story_director_status\s*>/gi, '')
+      .replace(/<!--\s*故事导演自检[\s\S]*?-->/gi, '')
+      .replace(/<(故事导演(?:自检|审查|审查说明))>[\s\S]*?<\/\1\s*>/gi, '')
+      .replace(/<UpdateVariable\b[^>]*>[\s\S]*?<\/UpdateVariable\s*>/gi, '')
+      .replace(/^\s*<(?:game|content)\b[^>]*>/i, '')
+      .trimStart()
+      .slice(0, 300);
+    const fromReply = parseDateFromText(stripped, { allowBareNumeric: false });
+    if (fromReply) return fromReply;
+  }
+  if (isPlainObject(statData)) {
+    const SKIP_KEYS = new Set(['故事导演', '章节史', '好感度日志', '历史', '最后出现时间', '$meta']);
+    const TIME_KEY = /^(?:时间|当前时间|日期|当前日期|date|time)$/i;
+    const queue = [{ node: statData, depth: 0 }];
+    const visited = new Set();
+    while (queue.length) {
+      const { node, depth } = queue.shift();
+      if (!isPlainObject(node) || visited.has(node) || depth > 4) continue;
+      visited.add(node);
+      for (const [k, v] of Object.entries(node)) {
+        if (SKIP_KEYS.has(k)) continue;
+        if (TIME_KEY.test(k)) {
+          const val = unwrap(v);
+          if (typeof val === 'string') {
+            const parsed = parseDateFromText(val, { allowBareNumeric: true });
+            if (parsed) return parsed;
+          }
+        } else if (depth < 4 && isPlainObject(v)) {
+          queue.push({ node: v, depth: depth + 1 });
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** 计算剧情日期向前跨越的天数；无基线或向后回退时返回 0。 */
+export function storyTimeJumpDays(prevDay, currentDay) {
+  const prev = Math.round(Number(prevDay));
+  const cur = Math.round(Number(currentDay));
+  if (!Number.isFinite(prev) || !Number.isFinite(cur) || prev <= 0 || cur <= 0 || cur <= prev) return 0;
+  return cur - prev;
+}

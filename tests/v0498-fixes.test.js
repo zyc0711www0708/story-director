@@ -71,9 +71,8 @@ function makeFixture({ customApiCfg = null, hasOracle = true } = {}) {
     return { host, run, c };
 }
 
-test('v0.49.8 version matches across manifest.json and index.js', () => {
-    assert.equal(manifest.version, '0.49.8');
-    assert.match(source, /const VERSION = '0\.49\.8';/);
+test('version matches across manifest.json and index.js', () => {
+    assert.match(source, new RegExp(`const VERSION = '${manifest.version.replaceAll('.', '\\.')}';`));
 });
 
 test('harvestReviewTag preserves sections III-V when <故事导演自检> is mentioned in inline backticks', () => {

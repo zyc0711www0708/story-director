@@ -65,6 +65,7 @@ import {
     worldbookDigest, setInterludeWritesAllowed, beatOrderSkipsRead,
     mergeBeats, remainingBeatBudget, worldbookUpdateDecision, setCoopScene, configureDesignPrompt,
     outlineAnchorIssue, parseOutlineReceipt,
+    TIME_JUMP_DAYS, STALE_AUTO_REPLAN_REPLIES, extractStoryDate, storyTimeJumpDays,
 } from './model.js';
 
 const ID = 'story-director';
@@ -74,7 +75,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.8';
+const VERSION = '0.49.9';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -166,8 +167,6 @@ const BEAT_MIN = 3;
  * 这条是给那种情形兜底的；真正治本的是正文模型按契约回报。
  */
 const FOCUS_STALE_REPLIES = 2;
-/** 同一拍连续卡住（或反复报缺铺垫）达到多少轮后，自动按当前最新剧情重排剩余拍。 */
-const STALE_AUTO_REPLAN_REPLIES = 3;
 
 /**
  * ★ 合理性审查的升级梯（见 handleBeatReview / model.js 的 `reviewLadder`）。
@@ -481,6 +480,11 @@ const DEFAULT = {
          * 那种情况下注入块会和上一轮几乎一样，模型很容易复读（见 buildInjection 里的叮嘱）。
          */
         focusBeatSince: 0,
+        /** ★ 0.49.9：当前拍/开章时的剧情公历日号（0 = 尚未建立基线）与 YYYY-MM-DD 文本。 */
+        beatStoryDay: 0,
+        beatStoryDate: '',
+        /** ★ 0.49.9：本章累计因卡拍触发的自动脱困次数（第 1 次局部重排，第 2 次起整章新开）。 */
+        staleReplanCount: 0,
         /** ★ 上面那种「同一拍卡住」时给注入用的一句话；换拍 / 正常时为空串。 */
         focusStale: '',
         /**
@@ -4037,18 +4041,26 @@ async function applyChapter(chapter, { live = null, quiet = false, keep = undefi
     const rt = s.run;
     rt.focusBeat = played + 1;
     markBeatTurn(rt);
+    rt.focusBeatSince = rt.beatAt;
+    rt.focusStale = '';
+    rt.setupNote = '';
+    rt.beatNote = '';
     rt.outlineReceipt = null;
     rt.outlineHold = '';
+    try {
+        const storyDate = extractStoryDate(captureDirectorReply()?.message?.mes, (live && live.stat_data) || mvuData()?.stat_data);
+        if (storyDate) {
+            rt.beatStoryDay = storyDate.dayNumber;
+            rt.beatStoryDate = storyDate.label;
+        }
+    } catch { /* ignore */ }
     // ★ **只有真的开出一章**（played === 0）才播「这一章」的基准：
     //   重排剩下的拍（played > 0）只是改后面的内容，不该把这一章的时钟与审查额度一起重置 ——
     //   以前这里无条件写，于是①级重排会把 `redesigns` 清零（升级梯永远升不上去）、
     //   把 `chapterOpenedAt` 推到当轮（余波 / 支线 warmup 的时钟被重排搅乱）。
     if (played === 0) {
         rt.chapterOpenedAt = rt.beatAt;
-        // ★ 0.27.3：整章重来时把「同一拍卡住」的旧提醒也清掉（它指的是上一章那一拍）。
-        rt.focusStale = '';
-        rt.setupNote = '';
-        rt.beatNote = '';
+        rt.staleReplanCount = 0;
         // 支线／插曲的节奏基准一起播在开章这一刻：这一个间隔之内只推主线，
         // 满了一个间隔才开始考虑往里面插配菜（挂机/狂点都不会提前）。
         rt.threadAt = rt.beatAt;
@@ -5218,7 +5230,8 @@ async function evaluateDirector({ live = null, reply } = {}) {
             const since = Math.round(toNumber(rt.focusBeatSince, 0));
             const landed = truthy(main[KEY_BEAT_DONE]);
             if (!since || Math.round(toNumber(rt.focusBeat, 0)) !== beat) {
-                rt.focusBeatSince = count;              // 换拍（或首次）→ 重新开始计时
+                rt.focusBeat = beat;
+                rt.focusBeatSince = count;              // 换拍（或首次）→ 同步拍号并重新开始计时
                 save();
             } else if (!landed && count - since >= FOCUS_STALE_REPLIES) {
                 const want = `第 ${beat} 拍已经连着演了 ${count - since} 轮还没落地`;
@@ -5241,6 +5254,12 @@ async function evaluateDirector({ live = null, reply } = {}) {
         //   用户报的「新章刚开、第 1 拍自己就落地了」就是旧值被当新回报吃了）。
         const mainReport = landingReportedByReply('main', reply, count);
         let mainLanded = mainReport === null ? truthy(main[KEY_BEAT_DONE]) : mainReport;
+        let storyDate = null;
+        try {
+            const replyText = reply?.message?.mes || (typeof captureDirectorReply === 'function' ? captureDirectorReply()?.message?.mes : '');
+            const stat = (live && live.stat_data) || mvuData()?.stat_data;
+            storyDate = extractStoryDate(replyText, stat);
+        } catch { /* ignore */ }
 
         // 大纲遵循强化只负责“写前合理性检查”（handleBeatReview）与当前锚点引导。
         // 正文完成后的落拍事实仍由原有世界状态回报决定；不能让写前自检反过来否决已经发生的正文。
@@ -5265,6 +5284,11 @@ async function evaluateDirector({ live = null, reply } = {}) {
                 rt.outlineHold = '';
                 rt.setupNote = '';                  // 这一拍落了 → 之前按着它的铺垫要求完成使命
                 rt.beatNote = '';
+                rt.staleReplanCount = 0;
+                if (storyDate) {
+                    rt.beatStoryDay = storyDate.dayNumber;
+                    rt.beatStoryDate = storyDate.label;
+                }
                 save();
                 await patchMain({ [KEY_BEAT]: next, [KEY_BEAT_DONE]: false }, { live });
                 toast(next > total
@@ -5283,8 +5307,75 @@ async function evaluateDirector({ live = null, reply } = {}) {
             return;
         }
 
-        // ★ 0.49.8：同一拍连续卡住 >= STALE_AUTO_REPLAN_REPLIES 轮仍未落地（跨时间/换地点/剧情转向），
-        //   自动按最新对话重排剩下的拍，不再死等旧剧情。
+        // ★ 0.49.9：大跨度剧情时间跳跃检测（>= TIME_JUMP_DAYS 天）——
+        //   不等 3 轮、不等模型报驳回，直接收尾旧时间线支线/插曲并整章重开新章（正常多日连贯推拍已在上方随落拍刷新基线）。
+        if (storyDate && beat <= total && !mainLanded && !truthy(main[KEY_BEAT_DONE])) {
+            const prevDay = Math.round(toNumber(rt.beatStoryDay, 0));
+            const prevDate = String(rt.beatStoryDate || '旧时间线');
+            if (!prevDay || storyDate.dayNumber < prevDay) {
+                rt.beatStoryDay = storyDate.dayNumber;
+                rt.beatStoryDate = storyDate.label;
+                save();
+            } else {
+                const jumpDays = storyTimeJumpDays(prevDay, storyDate.dayNumber);
+                if (jumpDays >= TIME_JUMP_DAYS && s.autoDirector && s.autoRedesign && canRunDirectorModel() && !storyGenerating) {
+                    rt.beatStoryDay = storyDate.dayNumber;
+                    rt.beatStoryDate = storyDate.label;
+                    rt.redesignAt = count;
+                    rt.focusBeatSince = count;
+                    rt.focusStale = '';
+                    rt.setupNote = '';
+                    rt.beatNote = '';
+                    rt.staleReplanCount = 0;
+                    save();
+                    if (typeof retireObsoleteSides === 'function') {
+                        await retireObsoleteSides({ live, reason: `时间跨越 ${jumpDays} 天自动收尾` });
+                    }
+                    if (typeof rememberChapter === 'function') {
+                        await rememberChapter(main, { live });
+                    }
+                    toast(`检测到剧情时间跨越 ${jumpDays} 天（${prevDate} → ${storyDate.label}），已收尾旧时间线支线，正在按当前最新时间与地点重开新章…`, 'warning');
+                    console.info(`[故事导演] 时间跳跃自动切章：${prevDate} → ${storyDate.label}（+${jumpDays} 天），收尾旧支线并整章重开。`);
+                    const epic = epicOf(rootOf(live));
+                    const needEvolveEpic = s.autoEpic && epicStarted(epic) && !epicFinished(epic) && typeof generateEpic === 'function';
+                    void (async () => {
+                        if (needEvolveEpic) {
+                            await generateEpic({
+                                quiet: true,
+                                force: true,
+                                mode: 'evolve',
+                                entry: null,
+                                diverged: `剧情时间已从 ${prevDate} 大幅跨越 ${jumpDays} 天至 ${storyDate.label}，旧章与旧地点已过期失效。请按最近对话中的当前时间、地点、在场人物与处境校准后续未写章节，不要再拉回旧时间线。`,
+                            });
+                        }
+                        const ok = await generateChapter({
+                            quiet: true,
+                            regenerate: true,
+                            force: true,
+                            restart: true,
+                            keep: 0,
+                            rejected: {
+                                state: REVIEW_REJECT,
+                                scrap: true,
+                                note: `剧情时间从 ${prevDate} 跨越 ${jumpDays} 天至 ${storyDate.label}，旧章已过时`,
+                                badBeats: beatsOf(main),
+                                reason: `剧情时间已大幅跨越 ${jumpDays} 天（${prevDate} → ${storyDate.label}），原章节与旧地点已彻底过期。请完全基于最近对话里的最新时间、地点、在场人物与局势重开新的一章，不要沿用旧章标题、旧地点或旧目标。`,
+                            },
+                        });
+                        if (!ok) {
+                            rt.redesignAt = 0;
+                            rt.beatStoryDay = prevDay;
+                            rt.beatStoryDate = prevDate;
+                            save();
+                        }
+                    })();
+                    return;
+                }
+            }
+        }
+
+        // ★ 0.49.8 + 0.49.9：同一拍连续卡住 >= STALE_AUTO_REPLAN_REPLIES 轮仍未落地（跨时间/换地点/剧情转向），
+        //   第 1 次自动重排剩余拍；第 2 次及以上直接收尾旧支线、归档旧章并整章新开；失败不锁死冷却。
         if (s.autoDirector && s.autoRedesign && canRunDirectorModel() && beat <= total && !mainLanded && !truthy(main[KEY_BEAT_DONE])) {
             const since = Math.round(toNumber(rt.focusBeatSince, 0));
             const staleRounds = since ? count - since : 0;
@@ -5292,26 +5383,51 @@ async function evaluateDirector({ live = null, reply } = {}) {
             const lastAt = Math.round(toNumber(rt.redesignAt, 0));
             if (staleRounds >= STALE_AUTO_REPLAN_REPLIES && (!lastAt || count - lastAt >= gap) && !storyGenerating) {
                 const played = Math.max(0, beat - 1);
+                const prevStaleCount = Math.round(toNumber(rt.staleReplanCount, 0));
+                const fullRestart = prevStaleCount >= 1;
                 rt.redesignAt = count;
                 rt.focusBeatSince = count;
                 rt.focusStale = '';
                 rt.setupNote = '';
                 rt.beatNote = '';
+                rt.staleReplanCount = prevStaleCount + 1;
                 save();
-                toast(`第 ${beat} 拍已连续 ${staleRounds} 轮未能落地（可能已跨时间/换地点或剧情转向），正在按当前最新剧情重排剩下的拍…`, 'warning');
-                console.info(`[故事导演] 卡拍自动脱困：第 ${beat} 拍连续 ${staleRounds} 轮未落地，自动重排剩余拍（保留已演的 ${played} 拍）。`);
-                void generateChapter({
+                if (fullRestart) {
+                    if (typeof retireObsoleteSides === 'function') {
+                        await retireObsoleteSides({ live, reason: `连续 ${prevStaleCount + 1} 次卡拍自动收尾` });
+                    }
+                    if (typeof rememberChapter === 'function') {
+                        await rememberChapter(main, { live });
+                    }
+                    toast(`本章已第 ${prevStaleCount + 1} 次卡拍停滞，已收尾旧支线，正在按最新剧情整章重开新章…`, 'warning');
+                    console.info(`[故事导演] 卡拍二次脱困：本章第 ${prevStaleCount + 1} 次触发，自动收尾旧支线并整章重开。`);
+                } else {
+                    toast(`第 ${beat} 拍已连续 ${staleRounds} 轮未能落地（可能已跨时间/换地点或剧情转向），正在按当前最新剧情重排剩下的拍…`, 'warning');
+                    console.info(`[故事导演] 卡拍自动脱困：第 ${beat} 拍连续 ${staleRounds} 轮未落地，自动重排剩余拍（保留已演的 ${played} 拍）。`);
+                }
+                void Promise.resolve(generateChapter({
                     quiet: true,
                     regenerate: true,
                     force: true,
-                    keep: played,
+                    ...(fullRestart ? { restart: true, keep: 0 } : { keep: played }),
                     rejected: {
                         state: REVIEW_REJECT,
-                        note: `第 ${beat} 拍已连续 ${staleRounds} 轮未能落地，原安排与当前时间/地点/走势脱节`,
+                        note: fullRestart
+                            ? `本章已连续 ${prevStaleCount + 1} 次卡拍停滞，旧章框架与当前剧情脱节`
+                            : `第 ${beat} 拍已连续 ${staleRounds} 轮未能落地，原安排与当前时间/地点/走势脱节`,
                         scrap: true,
-                        badBeats: beatsOf(main).slice(played),
-                        reason: `第 ${beat} 拍已连续 ${staleRounds} 轮未能落地。请先以最近对话里的最新时间、地点、在场人物与关系为准，放弃与现状脱节的旧安排，重排剩余的拍（已演的前 ${played} 拍不动）。`,
+                        badBeats: fullRestart ? beatsOf(main) : beatsOf(main).slice(played),
+                        reason: fullRestart
+                            ? '本章已反复卡拍脱节。请完全基于最近对话里的最新时间、地点、在场人物与关系重开新的一章，不要沿用旧章标题、旧地点或旧目标。'
+                            : `第 ${beat} 拍已连续 ${staleRounds} 轮未能落地。请先以最近对话里的最新时间、地点、在场人物与关系为准，放弃与现状脱节的旧安排，重排剩余的拍（已演的前 ${played} 拍不动）。`,
                     },
+                })).then((ok) => {
+                    if (!ok) {
+                        rt.redesignAt = 0;
+                        rt.focusBeatSince = Math.max(0, count - STALE_AUTO_REPLAN_REPLIES + 1);
+                        rt.staleReplanCount = prevStaleCount;
+                        save();
+                    }
                 });
                 return;
             }
@@ -5621,6 +5737,8 @@ function syncBeatBackOnRollback(count, snapshot = mvuData()?.stat_data?.[NS]) {
     if (Math.round(toNumber(rt.focusBeat, 0)) > target) rt.focusBeat = target;
     rt.beatAt = 0;                       // 回退后允许立刻重新落拍 —— 用户就是要重来这一拍
     rt.focusBeatSince = count;
+    rt.beatStoryDay = 0;
+    rt.beatStoryDate = '';
     rt.focusStale = '';
     rt.outlineReceipt = null;
     rt.outlineHold = '';
@@ -5645,6 +5763,32 @@ function spaced(at, count, every) {
 }
 
 /** 支线收尾扫描：落的标完成，长期没动又没落的标「已收尾」。 */
+async function retireObsoleteSides({ live = null, reason = '' } = {}) {
+    let threads = 0;
+    let interludes = 0;
+    const ended = new Date().toISOString();
+    for (const thread of threadsState(live)) {
+        if (!isLiveThread(thread)) continue;
+        await patchEntry('支线', thread.id, {
+            [THREAD_FIELDS.status]: STATUS_STALLED,
+            [THREAD_FIELDS.ended]: ended,
+            ...(reason ? { [THREAD_FIELDS.note]: reason } : {}),
+        }, { live });
+        threads++;
+    }
+    for (const item of interludesState(live)) {
+        if (!interludePending(item)) continue;
+        await patchEntry('插曲', item.id, {
+            [INTERLUDE_FIELDS.status]: STATUS_SKIPPED,
+        }, { live });
+        interludes++;
+    }
+    if (threads || interludes) {
+        console.info(`[故事导演] 已收尾旧时间线支线 ${threads} 条、跳过旧插曲 ${interludes} 条${reason ? `（${reason}）` : ''}。`);
+    }
+    return { threads, interludes };
+}
+
 async function sweepThreads({ live = null } = {}) {
     const list = threadsState(live);
     if (!list.length) return;
