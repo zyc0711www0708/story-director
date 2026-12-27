@@ -71,9 +71,8 @@ function makeFixture() {
     return { host, run, data };
 }
 
-test('v0.49.9 version matches across manifest.json and index.js', () => {
-    assert.equal(manifest.version, '0.49.9');
-    assert.match(source, /const VERSION = '0\.49\.9';/);
+test('version matches across manifest.json and index.js', () => {
+    assert.match(source, new RegExp(`const VERSION = '${manifest.version.replaceAll('.', '\\.')}';`));
 });
 
 test('extractStoryDate reads visible header / MVU time while ignoring thinking block history and fantasy text', () => {

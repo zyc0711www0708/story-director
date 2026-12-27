@@ -75,7 +75,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.9';
+const VERSION = '0.49.10';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -4578,9 +4578,14 @@ async function generateChapter({ quiet = true, regenerate = false, rejected = nu
         }
         const anchors = anchorsOf(chapter);
         if (anchors.length !== chapter[MAIN_BEATS].length || anchors.some((anchor) => !anchor)) {
-            reportBlockFailure('StoryChapters', raw, '剧情锚点缺失或与拍数不一致：每拍必须有一个同编号的非空锚点。本次结果未采用，请补齐后重试。');
-            markFailed(key);
-            return false;
+            if (settings().strengthenOutline === true) {
+                reportBlockFailure('StoryChapters', raw, '剧情锚点缺失或与拍数不一致：每拍必须有一个同编号的非空锚点。本次结果未采用，请补齐后重试。');
+                markFailed(key);
+                return false;
+            }
+            // 普通模式下不再因漏写/少写「剧情锚点」就扔掉整章，自动用每拍正文补齐。
+            chapter[MAIN_ANCHORS] = chapter[MAIN_BEATS].map((beatText, idx) => String(anchors[idx] || '').trim() || beatText);
+            console.debug(`[故事导演] 普通模式收到缺漏剧情锚点，已按拍文本自动补齐（共 ${chapter[MAIN_ANCHORS].length} 拍）。`);
         }
         if (settings().strengthenOutline === true) {
             const issue = anchors.map(outlineAnchorIssue).find(Boolean);
@@ -4814,6 +4819,9 @@ async function handleBeatReview({ live = null } = {}) {
     await patchMain({ [KEY_REVIEW]: REVIEW_PASS, [KEY_REVIEW_NOTE]: '' }, { live });
     clearReviewInLive(live);
 
+    const prevStrikes = Math.round(toNumber(s.run.reviewStrikes, 0));
+    const prevRedesignAt = Math.round(toNumber(s.run.redesignAt, 0));
+    const prevEpicRewroteFor = String(s.run.epicRewroteFor || '');
     // ★ 判定交给纯函数（model.js 的 reviewLadder）—— 这条原则必须能被离线测。
     const verdict = reviewLadder({
         strikes: s.run.reviewStrikes,
@@ -4826,35 +4834,56 @@ async function handleBeatReview({ live = null } = {}) {
     save();
 
     if (verdict.action === 'retry') {
-        // ★ **只重新设计还没演的拍** —— 已演的一字不动，篇章也一个字不动。
-        //   第 2 次起把措辞加硬（换一套推进方式），因为「同一个毛病再来一次」说明上一版换汤不换药。
-        const harder = verdict.attempt >= 2;
-        toast(`正文模型报「${why}——正按当前情况重排剩下的拍（第 ${verdict.attempt}/${STRIKES_BEFORE_EPIC} 次，已演的 ${played} 拍不动）。`, harder ? 'warning' : 'info');
-        console.info(`[故事导演] 审查重排（${verdict.reason}）：重设计《${String(unwrap(main[MAIN_TITLE]) ?? '当前章')}》剩下的拍，保留已演的 ${played} 拍。`
-            + (harder ? '第 2 次起要求换一套推进方式。' : ''));
-        void generateChapter({
-            quiet: true, regenerate: true, force: true, keep: played,
+        // 如果这一章已经改过篇章仍再次被驳回，说明旧章框架本身彻底脱节，直接整章重开跳出死循环。
+        const alreadyRewroteEpic = prevEpicRewroteFor === chapterId;
+        const harder = verdict.attempt >= 2 || alreadyRewroteEpic;
+        if (alreadyRewroteEpic) {
+            if (typeof retireObsoleteSides === 'function') {
+                await retireObsoleteSides({ live, reason: '改完篇章后仍被驳回，自动收尾旧支线并重开新章' });
+            }
+            if (typeof rememberChapter === 'function') {
+                await rememberChapter(main, { live });
+            }
+            toast(`这一章改过篇章后仍报「${why}」—— 已收尾旧支线，正在按最新剧情整章重开新章。`, 'warning');
+            console.info(`[故事导演] 改篇章后仍驳回：整章重开新章（不沿用旧章框架）。`);
+        } else {
+            toast(`正文模型报「${why}——正按当前情况重排剩下的拍（第 ${verdict.attempt}/${STRIKES_BEFORE_EPIC} 次，已演的 ${played} 拍不动）。`, harder ? 'warning' : 'info');
+            console.info(`[故事导演] 审查重排（${verdict.reason}）：重设计《${String(unwrap(main[MAIN_TITLE]) ?? '当前章')}》剩下的拍，保留已演的 ${played} 拍。`
+                + (harder ? '第 2 次起要求换一套推进方式。' : ''));
+        }
+        void Promise.resolve(generateChapter({
+            quiet: true, regenerate: true, force: true,
+            ...(alreadyRewroteEpic ? { restart: true, keep: 0 } : { keep: played }),
             rejected: {
                 state,
                 note,
                 scrap: harder,
-                badBeats: harder ? beatsOf(main).slice(played) : undefined,
-                reason: harder
-                    ? `这一章的**剩余部分**反复立不住（第 ${verdict.attempt} 次）：${note || state}。`
-                        + '请**换一套推进方式**：不要沿用原来剩下的那几拍的地点、人物组合与事件顺序，'
-                        + '换一条在当前处境下真正走得通的路 —— 但这一章要服务的长线目标不能丢。'
-                    : undefined,
+                badBeats: alreadyRewroteEpic ? beatsOf(main) : (harder ? beatsOf(main).slice(played) : undefined),
+                reason: alreadyRewroteEpic
+                    ? `这一章改过篇章后仍立不住：${note || state}。请完全基于最近对话里的最新时间、地点、在场人物与局势重开新的一章，不要沿用旧章标题、旧地点或旧目标。`
+                    : (harder
+                        ? `这一章的**剩余部分**反复立不住（第 ${verdict.attempt} 次）：${note || state}。`
+                            + '请**换一套推进方式**：不要沿用原来剩下的那几拍的地点、人物组合与事件顺序，'
+                            + '换一条在当前处境下真正走得通的路 —— 但这一章要服务的长线目标不能丢。'
+                        : undefined),
             },
+        })).then((ok) => {
+            if (!ok) {
+                s.run.redesignAt = prevRedesignAt;
+                s.run.reviewStrikes = prevStrikes;
+                save();
+                if (!panel?.hidden) render();
+            }
         });
         return true;
     }
 
-    // ★ 第 3 次（同一章累计）仍然不合适 → 才允许**改篇章**：只改还没写的那几章，然后重建这一章。
+    // ★ 第 3 次（同一章累计）仍然不合适 → 改篇章（只改还没写的章），并直接收尾旧支线、归档旧章、整章重开新章。
     //   ⚠ 同一章最多动一次（见 reviewLadder 的 ②）—— 记在 epicRewroteFor 上。
     s.run.epicRewroteFor = chapterId;
     save();
-    toast(`同一章第 ${verdict.attempt} 次报「${why}」——判断为**这一部往后几章的方向立不住**，正在请神谕改掉还没写的那几章，然后重排剩下的拍。`, 'warning');
-    console.info(`[故事导演] 升级：${verdict.reason} → 改篇章未写的章（只这一次），再重排《${String(unwrap(main[MAIN_TITLE]) ?? '当前章')}》剩下的拍。`);
+    toast(`同一章第 ${verdict.attempt} 次报「${why}」—— 正在校准篇章并按最新剧情整章重开新章。`, 'warning');
+    console.info(`[故事导演] 升级：${verdict.reason} → 改篇章未写的章（只这一次），收尾旧支线并整章重开新章。`);
     void (async () => {
         const ok = await generateEpic({
             quiet: true, force: true, mode: 'evolve', entry: null,
@@ -4863,19 +4892,31 @@ async function handleBeatReview({ live = null } = {}) {
                 + '如果某几章的设定本身不可行，就换掉那几章。**已经写过的章不要动，标题也不要改**（这一部还叫这个名字）。',
         });
         if (!ok) {
-            // 篇章没改成也不该把故事卡死：照样重排这一章（带着失败原因）
-            toast('篇章没能改成功 —— 仍然会重排这一章剩下的拍（它只是配料）。', 'warning');
+            // 篇章没改成也不该把故事卡死：照样整章重开新章
+            toast('篇章没能改成功 —— 仍然会按最新剧情整章重开新章。', 'warning');
         }
-        void generateChapter({
-            // ★ 同样保留已演过的拍：篇章换了方向，也只是「剩下的怎么走」要重新想。
-            quiet: true, regenerate: true, force: true, keep: played,
+        if (typeof retireObsoleteSides === 'function') {
+            await retireObsoleteSides({ live, reason: '同一章第 3 次驳回重开新章' });
+        }
+        if (typeof rememberChapter === 'function') {
+            await rememberChapter(main, { live });
+        }
+        const chOk = await generateChapter({
+            quiet: true, regenerate: true, force: true, restart: true, keep: 0,
             rejected: {
                 state, note, scrap: true,
-                badBeats: beatsOf(main).slice(played),
-                reason: '长线往后几章的方向已经被判定立不住，篇章刚刚改过。'
-                    + '这一章的**剩余部分**要按**新的长线方向**重新设计，不要沿用原来的设计。',
+                badBeats: beatsOf(main),
+                reason: '同一章累计第 3 次被判立不住，篇章已重新校准。'
+                    + '请完全按最近对话里的最新时间、地点、在场人物与新的长线方向重开新的一章，不要沿用旧章标题、旧地点或旧目标。',
             },
         });
+        if (!chOk) {
+            s.run.redesignAt = prevRedesignAt;
+            s.run.reviewStrikes = prevStrikes;
+            s.run.epicRewroteFor = prevEpicRewroteFor;
+            save();
+            if (!panel?.hidden) render();
+        }
     })();
     return true;
 }
@@ -6160,6 +6201,22 @@ function renderNowTab() {
     const chapterId = currentChapterId();
     const strikes = settings().run.reviewStrikesFor === chapterId ? Math.round(toNumber(settings().run.reviewStrikes, 0)) : 0;
     const epicRewrote = settings().run.epicRewroteFor === chapterId;
+    const countNow = aiMessageCount();
+    const gap = Math.max(0, Math.round(toNumber(s.redesignGap, 3)));
+    const lastRedesignAt = Math.round(toNumber(s.run.redesignAt, 0));
+    const pendingRedo = s.run.reviewFromReply?.state && reviewAction(s.run.reviewFromReply.state).kind === 'redo';
+    const redoLeft = pendingRedo && lastRedesignAt && countNow - lastRedesignAt < gap ? gap - (countNow - lastRedesignAt) : 0;
+    const lastErr = s.run.lastError;
+    const recentErr = lastErr?.at && (Date.now() - Number(lastErr.at) < 600000) ? lastErr : null;
+    const lastRaw = s.run.lastRawReply;
+    const recentBadFormat = lastRaw?.at && countNow - Number(lastRaw.at) <= 2 ? lastRaw : null;
+    const statusHints = [];
+    if (redoLeft > 0) statusHints.push(`驳回重排冷却中：还差 ${redoLeft} 轮（可在「设定」里把节流调小）`);
+    if (recentErr) {
+        const detail = String(recentErr.上游 || recentErr.detail || recentErr.kind || '未知错误').slice(0, 80);
+        statusHints.push(`上次自动生成失败（${String(recentErr.task || '导演')}）：${detail}（点「重新生成本章」可立即重试）`);
+    }
+    if (recentBadFormat) statusHints.push(`最近一次导演返回格式未通过解析（${String(recentBadFormat.tag || 'StoryChapters')}），可在下方「诊断」核对`);
     const mode = currentMode();
     const ilChapter = interludeChapterOf(rootOf());
     const ilBeats = interludeBeatsOf(ilChapter);
@@ -6237,7 +6294,9 @@ function renderNowTab() {
                 ${statusChip(canRunDirectorModel(), usingCustomApi() ? (canRunDirectorModel() ? '独立 API 可用' : '独立 API 未配全') : (canRunDirectorModel() ? '神谕可用' : '神谕不可用'))}
                 ${statusChip(isGlobalBookEnabled(PLUGIN_WORLD), isGlobalBookEnabled(PLUGIN_WORLD) ? '世界书已挂载' : '世界书未挂载')}
                 ${strikes > 0 ? statusChip(false, `这一章第 ${strikes}/${STRIKES_BEFORE_EPIC} 次被报不合适${epicRewrote ? '（已改过篇章）' : ''}`) : ''}
+                ${redoLeft > 0 ? statusChip(false, `驳回重排冷却中：还差 ${redoLeft} 轮`) : ''}
             </div>
+            ${statusHints.map((hint) => `<p class="sd-note">⚠ ${esc(hint)}</p>`).join('')}
             ${history.length ? `<p class="sd-note">已经走过的章：${esc(history.join(' → '))}</p>` : ''}
             <p class="sd-note sd-pacing">${esc(pacingHint())}</p>
             <div class="sd-row">

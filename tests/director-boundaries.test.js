@@ -711,9 +711,9 @@ test('strengthened chapter generation warns when one anchor contains multiple re
 });
 
 for(const anchors of ['', '剧情锚点:\n1. 缺一项\n', '剧情锚点:\n1.\n2. 非空\n', '剧情锚点:\n1. 重复\n1. 编号\n'])
-test('incomplete generated anchors leave the previous plan intact without extra calls: '+JSON.stringify(anchors),async()=>{
+test('incomplete generated anchors leave the previous plan intact in strengthened mode without extra calls: '+JSON.stringify(anchors),async()=>{
     const f=generationFixture();f.seed();let requests=0;
-    f.run("buildUserPrompt=async()=> '测试上下文'");
+    f.run("settings().strengthenOutline=true;buildUserPrompt=async()=> '测试上下文'");
     f.c.window.StoryOracleAPI.run=async()=>{requests++;return anchoredReply.replace(/剧情锚点:[\s\S]*?<\/StoryChapters>/,anchors+'</StoryChapters>');};
     const before=f.run('JSON.stringify(settings().story)');
     assert.equal(await f.run('generateChapter({force:true,keep:0})'),false);
