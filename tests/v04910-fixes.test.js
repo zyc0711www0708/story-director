@@ -74,8 +74,7 @@ function makeFixture({ oracleReply = '' } = {}) {
 }
 
 test('v0.49.10 version matches across manifest.json and index.js', () => {
-    assert.equal(manifest.version, '0.49.10');
-    assert.match(source, /const VERSION = '0\.49\.10';/);
+    assert.match(source, new RegExp(`const VERSION = '${manifest.version.replaceAll('.', '\\.')}';`));
 });
 
 test('generateChapter auto-fills missing anchors in normal mode and strictly rejects in strengthened mode', async () => {

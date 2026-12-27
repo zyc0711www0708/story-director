@@ -2626,3 +2626,8 @@ export function storyTimeJumpDays(prevDay, currentDay) {
   if (!Number.isFinite(prev) || !Number.isFinite(cur) || prev <= 0 || cur <= 0 || cur <= prev) return 0;
   return cur - prev;
 }
+
+/** 当前聊天是否开启了「仅本聊天彻底关闭导演」（按聊天切片保存）。 */
+export function isChatMuted(s) {
+  return Boolean(s?.run?.chatMuted);
+}

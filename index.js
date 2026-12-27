@@ -65,7 +65,7 @@ import {
     worldbookDigest, setInterludeWritesAllowed, beatOrderSkipsRead,
     mergeBeats, remainingBeatBudget, worldbookUpdateDecision, setCoopScene, configureDesignPrompt,
     outlineAnchorIssue, parseOutlineReceipt,
-    TIME_JUMP_DAYS, STALE_AUTO_REPLAN_REPLIES, extractStoryDate, storyTimeJumpDays,
+    TIME_JUMP_DAYS, STALE_AUTO_REPLAN_REPLIES, extractStoryDate, storyTimeJumpDays, isChatMuted,
 } from './model.js';
 
 const ID = 'story-director';
@@ -75,7 +75,7 @@ const SCHEMA_VERSION = 1;
  * 插件版本 —— **只用于显示**（真正的版本号在 `manifest.json`，酒馆按它判断有没有更新）。
  * ⚠ 改 manifest 的版本号时这里也要跟着改：`probe-about` 钉住了两者一致。
  */
-const VERSION = '0.49.10';
+const VERSION = '0.49.11';
 let coop = null;
 
 /** 我们自己的四个注入槽。故事神谕的引导用 'story_oracle_plan'，别的扩展也用各自的名字，互不占用。 */
@@ -433,11 +433,15 @@ const DEFAULT = {
     bookUnmountOnOff: true,
     /** 内部记账：上次关总开关时，是我们把世界书摘下来的吗？（见 bookUnmountOnOff） */
     bookMountedBySwitch: false,
+    /** 内部记账：上次切进「仅本聊天彻底关闭」的聊天时，是我们临时把全局世界书摘下来的吗？ */
+    bookUnmountedByChatMute: false,
 
     /** 运行游标（每个聊天一份切片，随聊天切换）。 */
     run: {
         chatId: '',
         replyClockVersion: 1,
+        /** ★ 0.49.11：仅当前聊天彻底关闭导演（零注入、零调用、不写变量、临时摘世界书；不影响其他聊天）。 */
+        chatMuted: false,
         /**
          * ★ **就位基准**：插件开始管这个聊天时的 AI 回复数。
          *
@@ -1030,6 +1034,7 @@ function adoptInterludeBeatFromMvu() {
  * 比较一下再写，回声在第一圈就断掉了。
  */
 async function pushTokens() {
+    if (isChatMuted(settings())) return false;
     const api = mvu();
     if (!api?.replaceMvuData) return false;
     const d = mvuData();
@@ -1278,6 +1283,7 @@ function namespaceReport(ns) {
 function bindVariableInterception() {
     const handler = (variables, commands) => {
         try {
+            if (isChatMuted(settings())) return;
             if (!variables || !Array.isArray(commands) || !commands.length) return;
             if (!isPlainObject(variables.stat_data)) return;
             const { owned, applied } = applyNsCommands(variables.stat_data, commands);
@@ -1424,14 +1430,14 @@ async function syncNsToChatImpl(live = null) {
  */
 let namespaceOperations = 0;
 async function ensureNamespace(options = {}) {
-    if (settings().onlyCoop) return false;
+    if (settings().onlyCoop || isChatMuted(settings())) return false;
     namespaceOperations++;
     try { return await ensureNamespaceImpl(options); } finally { namespaceOperations--; }
 }
 
 async function ensureNamespaceImpl({ notify = false, live = null } = {}) {
     const s = settings();
-    if (s.onlyCoop || s.run.replyClockVersion === 0) return false;
+    if (s.onlyCoop || isChatMuted(s) || s.run.replyClockVersion === 0) return false;
     const api = mvu();
     // ★ **先看有没有回退**（删楼 / 回退一层），而且必须在**任何写 MVU 之前**：
     //   否则我们会先把手里的旧进度推回去，把「快照里那个更早的进度」覆盖掉，就再也退不回来了
@@ -1768,11 +1774,12 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
     const ensureMountedIfDesired = () => {
         const s = settings();
         const shouldMount = mount === null
-            ? (!!s.autoMountBook && s.autoDirector !== false && !s.onlyCoop)
+            ? (!!s.autoMountBook && s.autoDirector !== false && !s.onlyCoop && !isChatMuted(s))
             : !!mount;
         if (!shouldMount || isGlobalBookEnabled(PLUGIN_WORLD)) return false;
         setGlobalBook(PLUGIN_WORLD, true);
         s.bookMountedBySwitch = false;
+        s.bookUnmountedByChatMute = false;
         save();
         return true;
     };
@@ -1854,7 +1861,7 @@ async function installBundledWorldbook({ notify = true, mount = null, ifMissing 
     try { await updateWorldInfoList(); } catch (error) { console.debug('[故事导演] 刷新世界书列表失败', error); }
     const mountedNow = ensureMountedIfDesired();
     const shouldMount = mount === null
-        ? (!!settings().autoMountBook && settings().autoDirector !== false && !settings().onlyCoop)
+        ? (!!settings().autoMountBook && settings().autoDirector !== false && !settings().onlyCoop && !isChatMuted(settings()))
         : !!mount;
     if (panel && !panel.hidden) render();
     if (notify) {
@@ -1915,7 +1922,7 @@ function substitute(text) {
  * 支线/插曲按开关与数量注入，位置都在主线之后 —— 冲突时以主线为准。
  */
 function buildInjection(live = null) {
-    if (settings().onlyCoop || coop?.occupies()) return '';
+    if (isChatMuted(settings()) || settings().onlyCoop || coop?.occupies()) return '';
     const s = settings();
     const root = rootOf(live);
     const main = mainOf(root);
@@ -2030,6 +2037,15 @@ function currentBeatLine() {
 function syncMainInjection() {
     try {
         const s = settings();
+        if (isChatMuted(s)) {
+            setExtensionPrompt(SLOT.main, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+            setExtensionPrompt(SLOT.threads, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+            setExtensionPrompt(SLOT.interludes, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+            setExtensionPrompt(SLOT.contract, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+            setExtensionPrompt(SLOT.coop, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+            if (panel && !panel.hidden) renderDiagnostics('', '');
+            return;
+        }
         syncInterludeWrites();
         const text = buildInjection();
         const depth = Math.max(0, Math.round(toNumber(s.injectDepth, 4)));
@@ -2112,22 +2128,29 @@ function renderDiagnostics(text = null, contract = null) {
                 ? `上次上下文：世界书 ${lastContextStats.wiChars} 字(≈${lastContextStats.wiTokens} tok${lastContextStats.wiTruncated ? ',已裁' : ''}) · 对话 ${lastContextStats.transcriptChars} 字(≈${lastContextStats.transcriptTokens} tok${lastContextStats.transcriptTruncated ? ',已裁' : ''}) · 酒馆上限 ${lastContextStats.hostTokens} tok（${lastContextStats.hostSource || '自动'}）`
                 : '',
             `导演：${s.autoDirector ? '自动推进中' : '已暂停'}`,
+            `本聊天：${isChatMuted(s) ? '已彻底关闭（零注入／零调用／不写变量／不挂世界书）' : '正常'}`,
             `本聊天切片：${s.chatSliceKey || '未就绪'}`,
         ].join('　');
     }
     const preview = panel?.querySelector('.sd-inject-preview');
-    if (preview) preview.textContent = text ?? buildInjection() ?? '（当前没有注入内容）';
+    if (preview) {
+        preview.textContent = isChatMuted(s)
+            ? '（本聊天已彻底关闭导演，无注入内容）'
+            : (text ?? buildInjection() ?? '（当前没有注入内容）');
+    }
     const contractNode = panel?.querySelector('.sd-contract-preview');
     if (contractNode) {
-        contractNode.textContent = contract
-            ?? (settings().injectContract
-                ? renderContractSection({
-                    banUserAction: settings().banUserAction !== false,
-                    strengthenOutline: settings().strengthenOutline === true,
-                    anchor: settings().strengthenOutline === true ? currentAnchor(main) : '',
-                    includeSelfCheck: settings().injectSelfCheck !== false,
-                }).join('\n')
-                : '（变量契约注入已关）');
+        contractNode.textContent = isChatMuted(s)
+            ? '（本聊天已彻底关闭导演，无变量契约注入）'
+            : (contract
+                ?? (settings().injectContract
+                    ? renderContractSection({
+                        banUserAction: settings().banUserAction !== false,
+                        strengthenOutline: settings().strengthenOutline === true,
+                        anchor: settings().strengthenOutline === true ? currentAnchor(main) : '',
+                        includeSelfCheck: settings().injectSelfCheck !== false,
+                    }).join('\n')
+                    : '（变量契约注入已关）'));
     }
 }
 
@@ -2347,6 +2370,7 @@ function harvestReviewTag(messageId) {
 }
 
 function cleanupStatusEchoInChat({ notify = true } = {}) {
+    if (isChatMuted(settings())) return 0;
     let cleaned = 0;
     try {
         for (let i = 0; i < chat.length; i++) {
@@ -3593,6 +3617,7 @@ function justAborted(ms = 10000) {
 
 /** 正常等待不算生成失败；手动操作需要说明具体占用者，自动检查保持安静。 */
 function generationBlockReason(label = '剧情') {
+    if (isChatMuted(settings())) return '本聊天已彻底关闭故事导演；如需生成请先取消「仅本聊天彻底关闭导演」。';
     if (settings().onlyCoop && !String(label).startsWith('Coop')) return '独立 Coop 模式下不能生成剧情导演内容，请先关闭该模式。';
     if (coop?.occupies() && !String(label).startsWith('Coop')) {
         const event = coop.event?.();
@@ -4931,6 +4956,7 @@ function firstChapterBlocker({ live = null } = {}) {
     const count = aiMessageCount();
     const rounds = roundsSinceArmed(rt);
     if (!s.enabled) return { key: 'plugin-off', text: '插件已停用（扩展列表里重新启用）' };
+    if (isChatMuted(s)) return { key: 'chat-muted', text: '本聊天已彻底关闭故事导演 —— 取消上方「仅本聊天彻底关闭导演」后即可恢复' };
     if (!mvu()) return { key: 'no-mvu', text: 'MVU 没加载：先确认酒馆助手与 MVU 装好了' };
     // ⚠ 0.26.0 起剧情状态住在插件里，所以「有没有变量」要看 **MVU 那棵树在不在**
     //   （它是模型回报进度、也是插件写 token 的地方），不能拿插件里的 story 判断。
@@ -5000,6 +5026,7 @@ function noteAttempt(ok, error) {
  */
 async function evaluateDirector({ live = null, reply } = {}) {
     if (reply && !isCurrentDirectorReply(reply)) return;
+    if (isChatMuted(settings())) { syncMainInjection(); return; }
     if (settings().onlyCoop) { syncMainInjection(); return; }
     if (coop?.occupies()) { syncMainInjection(); return; }
     if (evaluating) return;
@@ -5879,6 +5906,7 @@ function registerOracleAction(api) {
         icon: 'fa-solid fa-clapperboard',
         title: '采用为本故事的下一章',
         onClick: (_el, raw) => {
+            if (isChatMuted(settings())) { toast('本聊天已彻底关闭故事导演，请先取消该开关。', 'info'); return; }
             if (settings().onlyCoop) { toast('独立 Coop 模式下不能采用剧情章节。', 'info'); return; }
             const blocks = parseBlocks(raw, 'StoryChapters');
             if (!blocks.length) {
@@ -5922,7 +5950,7 @@ function registerOracleMode(api) {
                 const beats = beatsOf(main);
                 now.textContent = `当前章：${String(unwrap(main[MAIN_TITLE]) ?? '').trim() || '未开篇'}　拍 ${beats.length ? `${currentBeat(main)}/${beats.length}` : '—'}　`
                     + `支线 ${liveThreads().length}　插曲 ${interludesState().filter(interludePending).length}　`
-                    + `${settings().autoDirector ? '自动推进中' : '已暂停'}`;
+                    + `${isChatMuted(settings()) ? '本聊天已彻底关闭' : (settings().autoDirector ? '自动推进中' : '已暂停')}`;
             };
             row.innerHTML = '<button type="button" class="sd-bar-btn" data-act="chapter">设计下一章</button>'
                 + '<button type="button" class="sd-bar-btn" data-act="thread">加一条支线</button>'
@@ -5959,7 +5987,7 @@ function oracleReady(api) {
     registerOracleAction(api);
     registerOracleMode(api);
     void ensureNamespace();
-    if (!mainStarted() && settings().autoDirector) {
+    if (!isChatMuted(settings()) && !mainStarted() && settings().autoDirector) {
         // 神谕一就绪就顺手把第一章补上（页面加载时神谕常常还没准备好）
         window.setTimeout(() => { void evaluateDirector(); }, 800);
     }
@@ -5978,7 +6006,7 @@ function bindDirectorSignals() {
     try {
         eventSource?.on?.('message_deleted', () => {
             const s = settings();
-            if (!s.enabled || s.onlyCoop || coop?.occupies() || !chatKey() || s.run.chatId !== chatKey()) return;
+            if (!s.enabled || isChatMuted(s) || s.onlyCoop || coop?.occupies() || !chatKey() || s.run.chatId !== chatKey()) return;
             const count = aiMessageCount();
             if (!(s.run.lastCount > count || s.run.lastLandedTurn > count)) return;
             if (repairRunCursors(s.run, count)) save();
@@ -5992,12 +6020,13 @@ function bindDirectorSignals() {
     } catch { /* ignore */ }
     const updates = new WeakMap();
     const onStarted = (variables) => {
+        if (isChatMuted(settings())) return;
         if (variables && typeof variables === 'object') {
             updates.set(variables, captureDirectorReply());
         }
     };
     const onEnded = (variables) => {
-        if (settings().onlyCoop) return;
+        if (isChatMuted(settings()) || settings().onlyCoop) return;
         const reply = updates.get(variables) || captureDirectorReply();
         if (!isCurrentDirectorReply(reply)) return;
         try { harvestReviewTag(reply.id); } catch { /* ignore */ }
@@ -6020,7 +6049,7 @@ function bindDirectorSignals() {
     for (const name of ['message_received', 'message_edited', 'message_updated', 'message_swiped', 'message_sent']) {
         try {
             eventSource?.on?.(name, (id) => {
-                if (settings().onlyCoop) return;
+                if (isChatMuted(settings()) || settings().onlyCoop) return;
                 // 发送用户楼也保留心跳兜底，落拍只能取发出时最近的角色回复。
                 const reply = captureDirectorReply(name !== 'message_sent' && Number.isInteger(id) ? id : undefined);
                 if (!isCurrentDirectorReply(reply)) {
@@ -6049,6 +6078,7 @@ function bindDirectorSignals() {
     for (const name of ['mag_variable_initiailized', 'mag_variable_initialized']) {
         try {
             eventSource?.on?.(name, () => {
+                if (isChatMuted(settings())) return;
                 if (settings().enabled) void ensureNamespace();
                 scheduleEvaluate(AFTER_MVU_DELAY, captureDirectorReply());
             });
@@ -6144,6 +6174,7 @@ function busyChip() {
  */
 function pacingHint() {
     const s = settings();
+    if (isChatMuted(s)) return '本聊天已彻底关闭导演：零注入、不调模型、不写变量、临时摘掉世界书（不影响其他聊天）。';
     if (!s.autoDirector) return '总开关是关着的（面板顶上那个 ⏻）：不会自己调模型；注入与手动按钮照常。';
     const rt = s.run;
     const count = aiMessageCount();
@@ -6289,6 +6320,7 @@ function renderNowTab() {
             <div class="sd-card-head"><span class="sd-card-title">导演状态</span></div>
             <div class="sd-chips">
                 ${busyChip()}
+                ${isChatMuted(s) ? statusChip(false, '本聊天：已彻底关闭') : ''}
                 ${statusChip(!!s.autoDirector, s.autoDirector ? '总开关：开' : '总开关：关')}
                 ${statusChip(!!mvu(), mvu() ? 'MVU 就绪' : 'MVU 未加载')}
                 ${statusChip(canRunDirectorModel(), usingCustomApi() ? (canRunDirectorModel() ? '独立 API 可用' : '独立 API 未配全') : (canRunDirectorModel() ? '神谕可用' : '神谕不可用'))}
@@ -6302,6 +6334,9 @@ function renderNowTab() {
             <div class="sd-row">
                 <button type="button" class="sd-btn sd-toggle-director">${s.autoDirector ? '关掉总开关' : '打开总开关'}</button>
                 <button type="button" class="sd-btn sd-clear-story">清空这个故事</button>
+            </div>
+            <div class="sd-row">
+                <button type="button" class="sd-btn sd-toggle-chat-mute${isChatMuted(s) ? ' is-active' : ''}" aria-pressed="${isChatMuted(s) ? 'true' : 'false'}">${isChatMuted(s) ? '恢复本聊天导演（当前已彻底关闭）' : '仅本聊天彻底关闭导演'}</button>
             </div>
         </div>
         <details class="sd-fold">
@@ -6335,6 +6370,7 @@ function renderNowTab() {
     host.querySelector('.sd-manage-thread')?.addEventListener('click', () => { settings().tab = 'side'; save(); render(); });
     host.querySelector('.sd-manage-interlude')?.addEventListener('click', () => { settings().tab = 'side'; save(); render(); });
     host.querySelector('.sd-toggle-director')?.addEventListener('click', () => { toggleMaster(); });
+    host.querySelector('.sd-toggle-chat-mute')?.addEventListener('click', () => { toggleChatMuted(); });
     host.querySelector('.sd-clear-story')?.addEventListener('click', () => { void clearStory(); });
     host.querySelector('.sd-start-interlude')?.addEventListener('click', () => {
         void generateInterludeChapter({ quiet: false, force: true });
@@ -6756,6 +6792,7 @@ function renderSetTab() {
         <div class="sd-card">
             <div class="sd-card-head"><span class="sd-card-title">自动化</span></div>
             <label class="sd-switch"><input name="auto-director" type="checkbox"> <b>总开关</b>（面板顶上的 ⏻，关掉＝只手动生成与采用，插件不再自己调模型）</label>
+            <label class="sd-switch"><input name="chat-muted" type="checkbox"> <b>仅本聊天彻底关闭导演</b>（只影响当前聊天：清空全部提示词注入、不调模型、不写 MVU、临时摘掉世界书，切到别的聊天自动恢复）</label>
             <label class="sd-switch"><input name="auto-beat" type="checkbox"> 自动换拍（当前拍落了就进入下一拍）</label>
             <label class="sd-switch"><input name="auto-chapter" type="checkbox"> 自动换章（章目标达成后请神谕开下一章）</label>
             <label class="sd-switch"><input name="auto-thread" type="checkbox"> 自动续支线</label>
@@ -6890,6 +6927,13 @@ function renderSetTab() {
         });
     };
     bind('auto-director', 'autoDirector');
+    const chatMuteNode = host.querySelector(t('chat-muted'));
+    if (chatMuteNode) {
+        chatMuteNode.checked = isChatMuted(s);
+        chatMuteNode.addEventListener('change', () => {
+            if (!setChatMuted(chatMuteNode.checked)) chatMuteNode.checked = isChatMuted(settings());
+        });
+    }
     bind('auto-beat', 'autoBeat');
     bind('auto-chapter', 'autoChapter');
     bind('auto-thread', 'autoThread');
@@ -6976,6 +7020,10 @@ function renderSetTab() {
         void installBundledWorldbook({ notify: true, mount: settings().autoMountBook, ifMissing: false });
     });
     host.querySelector('.sd-mount-book')?.addEventListener('click', () => {
+        if (isChatMuted(settings())) {
+            toast('本聊天已彻底关闭导演，请先取消「仅本聊天彻底关闭导演」再挂载世界书。', 'info');
+            return;
+        }
         setGlobalBook(PLUGIN_WORLD, true);
         toast('已把世界书「' + PLUGIN_WORLD + '」挂到全局世界书。', 'success');
         render();
@@ -7118,15 +7166,21 @@ function syncBookWithMaster(on) {
     if (s.bookUnmountOnOff === false) return '';       // 用户把这条自动行为关了
     try {
         if (!on) {
-            if (!isGlobalBookEnabled(PLUGIN_WORLD)) { s.bookMountedBySwitch = false; return ''; }
+            if (!isGlobalBookEnabled(PLUGIN_WORLD)) {
+                s.bookMountedBySwitch = !!s.bookUnmountedByChatMute;
+                s.bookUnmountedByChatMute = false;
+                return '';
+            }
             setGlobalBook(PLUGIN_WORLD, false);
             s.bookMountedBySwitch = true;
             console.info(`[故事导演] 总开关关闭：顺手把世界书「${PLUGIN_WORLD}」从全局挂载摘掉了（开回来时会挂回）。`);
             return `世界书「${PLUGIN_WORLD}」已从全局挂载摘掉（开回来会自动挂上）。`;
         }
+        if (s.run?.chatMuted) return '';
         if (!s.bookMountedBySwitch) return '';          // 不是我们摘的 → 不擅自挂
         setGlobalBook(PLUGIN_WORLD, true);
         s.bookMountedBySwitch = false;
+        s.bookUnmountedByChatMute = false;
         console.info(`[故事导演] 总开关打开：把世界书「${PLUGIN_WORLD}」挂回全局。`);
         return `世界书「${PLUGIN_WORLD}」已挂回全局。`;
     } catch (error) {
@@ -7173,20 +7227,107 @@ function renderPower() {
     const host = panel?.querySelector('.sd-powerbar');
     if (!host) return;
     const on = !!settings().autoDirector;
+    const muted = isChatMuted(settings());
     host.classList.toggle('is-off', !on);
+    host.classList.toggle('is-muted', muted);
     host.innerHTML = `
-        <button type="button" class="sd-power" aria-pressed="${on ? 'true' : 'false'}"
-            title="${on ? '点一下 = 关掉总开关：插件不再自己调模型' : (settings().onlyCoop ? '点一下 = 允许自动 Coop' : '点一下 = 打开总开关：插件会自己推进剧情')}">
-            <span class="sd-power-dot">⏻</span>
-            <span class="sd-power-label">总开关 · ${on ? '开' : '关'}</span>
-        </button>
-        <span class="sd-power-hint">${settings().onlyCoop
-            ? (on ? '独立 Coop：允许自动 Coop；剧情导演暂停。' : '独立 Coop：自动调用已暂停，手动 Coop 仍可使用。')
-            : (on ? '它正在自己推进：定篇章 / 开章 / 换拍 / 支线 / 插曲。' : '已关：不会自己调模型，注入与手动按钮照常。')}</span>`;
+        <div class="sd-power-row">
+            <button type="button" class="sd-power" aria-pressed="${on ? 'true' : 'false'}"
+                title="${on ? '点一下 = 关掉总开关：插件不再自己调模型' : (settings().onlyCoop ? '点一下 = 允许自动 Coop' : '点一下 = 打开总开关：插件会自己推进剧情')}">
+                <span class="sd-power-dot">⏻</span>
+                <span class="sd-power-label">总开关 · ${on ? '开' : '关'}</span>
+            </button>
+            <span class="sd-power-hint">${settings().onlyCoop
+                ? (on ? '独立 Coop：允许自动 Coop；剧情导演暂停。' : '独立 Coop：自动调用已暂停，手动 Coop 仍可使用。')
+                : (on ? '它正在自己推进：定篇章 / 开章 / 换拍 / 支线 / 插曲。' : '已关：不会自己调模型，注入与手动按钮照常。')}</span>
+        </div>
+        <div class="sd-chat-mute-row">
+            <button type="button" class="sd-chat-mute-btn${muted ? ' is-muted' : ''}" aria-pressed="${muted ? 'true' : 'false'}"
+                title="${muted ? '点一下 = 恢复本聊天的故事导演' : '点一下 = 仅在当前聊天彻底关闭导演（零注入、不调模型、不写变量、临时摘掉世界书），不影响其他聊天'}">
+                <span class="sd-power-dot">${muted ? '✕' : '○'}</span>
+                <span class="sd-power-label">${muted ? '仅本聊天彻底关闭 · 已开启' : '仅本聊天彻底关闭导演'}</span>
+            </button>
+            <span class="sd-power-hint">${muted
+                ? '仅本聊天完全停用：零注入 / 不调模型 / 不写变量 / 不挂世界书（不影响其他聊天）。'
+                : '只作用于当前聊天：彻底清空注入与世界书，不影响其他聊天。'}</span>
+        </div>`;
     const coopToggle = panel.querySelector('.sd-only-coop');
     if (coopToggle) coopToggle.checked = !!settings().onlyCoop;
     host.querySelector('.sd-power')?.addEventListener('click', () => { toggleMaster(); });
+    host.querySelector('.sd-chat-mute-btn')?.addEventListener('click', () => { toggleChatMuted(); });
     renderBusyBar();
+}
+
+/**
+ * ★ 0.49.11：按当前聊天的静音状态临时摘/挂全局世界书「故事导演」。
+ * 与总开关记账（bookMountedBySwitch）协作：只在我们摘掉的前提下自动挂回，不擅自挂载用户本来没挂的世界书。
+ */
+function syncBookWithChatMute() {
+    const s = settings();
+    if (s.bookUnmountOnOff === false) return '';
+    try {
+        if (isChatMuted(s)) {
+            if (isGlobalBookEnabled(PLUGIN_WORLD)) {
+                setGlobalBook(PLUGIN_WORLD, false);
+                s.bookUnmountedByChatMute = true;
+                save();
+                console.info(`[故事导演] 本聊天已彻底关闭：临时摘掉全局世界书「${PLUGIN_WORLD}」（切回其他聊天会自动挂回）。`);
+                return `世界书「${PLUGIN_WORLD}」已临时摘掉（切回其他聊天会自动挂回）。`;
+            }
+            return '';
+        }
+        if ((s.bookUnmountedByChatMute || s.bookMountedBySwitch) && s.autoDirector !== false && !s.onlyCoop) {
+            const hadFlag = !!s.bookUnmountedByChatMute || !!s.bookMountedBySwitch;
+            if (!isGlobalBookEnabled(PLUGIN_WORLD)) {
+                setGlobalBook(PLUGIN_WORLD, true);
+                s.bookUnmountedByChatMute = false;
+                s.bookMountedBySwitch = false;
+                save();
+                console.info(`[故事导演] 当前聊天已启用导演：将世界书「${PLUGIN_WORLD}」挂回全局。`);
+                return `世界书「${PLUGIN_WORLD}」已挂回全局。`;
+            }
+            if (hadFlag) {
+                s.bookUnmountedByChatMute = false;
+                s.bookMountedBySwitch = false;
+                save();
+            }
+        }
+        return '';
+    } catch (error) {
+        console.debug('[故事导演] 按聊天静音状态摘挂世界书失败', error);
+        return '';
+    }
+}
+
+function toggleChatMuted(force) {
+    return setChatMuted(force === undefined ? !isChatMuted(settings()) : !!force);
+}
+
+function setChatMuted(want, { notify = true } = {}) {
+    const key = chatKey();
+    if (!key) {
+        if (notify) toast('请先进入一个聊天，再单独关闭该聊天的故事导演。', 'info');
+        return false;
+    }
+    const s = settings();
+    const next = !!want;
+    if (isChatMuted(s) === next) return false;
+    if (next && storyGenerating) abortGenerate();
+    s.run.chatMuted = next;
+    if (s.run.chatId !== key) s.run.chatId = key;
+    if (!next && s.autoDirector && !s.onlyCoop) armNow(s.run);
+    const bookNote = syncBookWithChatMute();
+    persistChatSlice();
+    syncMainInjection();
+    if (!next && !s.onlyCoop) void ensureNamespace();
+    render();
+    if (notify) {
+        toast(next
+            ? `已仅在本聊天彻底关闭故事导演：零注入、不调模型、不写变量（不影响其他聊天）。${bookNote}`
+            : `已恢复本聊天的故事导演。${bookNote}`,
+        next ? 'info' : 'success');
+    }
+    return true;
 }
 
 function render() {
@@ -7319,21 +7460,25 @@ async function regenerateRemainingBeats() {
 
 async function clearStory() {
     if (!window.confirm('清空这个故事的主线、支线与插曲？故事状态会被重置（角色卡自己的变量不受影响）。')) return;
-    await patchMain({ ...emptyMain() });
     const s = settings();
+    const wasMuted = isChatMuted(s);
+    if (!wasMuted) await patchMain({ ...emptyMain() });
     s.chapters = {};
     s.story = {};                    // 计划整个清掉（0.26.0 起它住在插件里）
     s.run = JSON.parse(JSON.stringify(DEFAULT.run));
     s.run.chatId = chatKey();
-    save();
-    // MVU 那边只留 token 骨架：把它也复位，免得模型看到上一局留下的「本拍已落」
-    const api = mvu();
-    const d = mvuData();
-    if (api?.replaceMvuData && isPlainObject(d?.stat_data)) {
-        d.stat_data[NS] = {};
-        try { await writeMvu(d); } catch { /* ignore */ }
+    if (wasMuted) s.run.chatMuted = true;
+    persistChatSlice();
+    if (!wasMuted) {
+        // MVU 那边只留 token 骨架：把它也复位，免得模型看到上一局留下的「本拍已落」
+        const api = mvu();
+        const d = mvuData();
+        if (api?.replaceMvuData && isPlainObject(d?.stat_data)) {
+            d.stat_data[NS] = {};
+            try { await writeMvu(d); } catch { /* ignore */ }
+        }
+        await pushTokens();
     }
-    await pushTokens();
     failedKeys.clear();
     syncMainInjection();
     render();
@@ -7408,7 +7553,7 @@ async function forceOpenStory() {
  * @returns {Promise<{story: object|null, message: object|null, chat: object|null, changed: boolean}>}
  */
 async function migrateLegacyKeysBothScopes(options = {}) {
-    if (settings().onlyCoop) return;
+    if (settings().onlyCoop || isChatMuted(settings())) return;
     namespaceOperations++;
     try { return await migrateLegacyKeysBothScopesImpl(options); } finally { namespaceOperations--; }
 }
@@ -7516,6 +7661,8 @@ function exposeDiagnostics() {
             generating: () => ({ 生成中: storyGenerating, 在生成什么: genLabel, 已等秒数: genStartedAt ? Math.round((Date.now() - genStartedAt) / 1000) : 0, 已收字数: genChars, 支持中断: typeof genCtl?.abort === 'function' }),
             // ★ 0.27.7：总开关（面板 ⏻ 与设定页那个勾是同一个）。排查「世界书为什么被摘了」用它。
             master: (want) => setMaster(!!want),
+            // ★ 0.49.11：仅本聊天彻底关闭导演开关。
+            chatMuted: (want) => (want === undefined ? isChatMuted(settings()) : setChatMuted(!!want)),
             // ★ 0.27.9：走一遍「重新定篇章（换一部）」那条真实路径（面板按钮调的就是它）。
             //   排查 / 回归用：能看出「旧的这一部是被归档了，还是只当废弃提醒」。
             rebuildEpic: () => generateEpic({ quiet: false, force: true, mode: 'establish', entry: 0 }),
@@ -7528,6 +7675,7 @@ function exposeDiagnostics() {
             book: () => ({
                 已全局挂载: isGlobalBookEnabled(PLUGIN_WORLD),
                 是我们随总开关摘的: !!settings().bookMountedBySwitch,
+                是我们按本聊天静音摘的: !!settings().bookUnmountedByChatMute,
                 随总开关摘挂: settings().bookUnmountOnOff !== false,
             }),
             // ★ 0.32.0：导出文本（不弹窗，直接拿字符串，方便对着看格式）；以及「清空篇章与主线」。
@@ -7597,7 +7745,7 @@ function exposeDiagnostics() {
                         窗口秒: Math.round(toNumber(v?.ms, 0) / 1000),
                         上游的锅: Math.round(toNumber(v?.ms, 0)) >= PROVIDER_RETRY_BACKOFF,
                     })),
-                    档位: { 自动导演: settings().autoDirector, 自动定篇章: settings().autoEpic, 自动换章: settings().autoChapter, 基调: settings().tone },
+                    档位: { 自动导演: settings().autoDirector, 本聊天彻底关闭: isChatMuted(settings()), 自动定篇章: settings().autoEpic, 自动换章: settings().autoChapter, 基调: settings().tone },
                 };
             },
         };
@@ -8341,8 +8489,9 @@ function init() {
         ask: askCoop,
         designTemplates: async profile => designTemplates(await readOurWorldbookEntries(), profile),
         refreshPrompts: () => readOurWorldbookEntries(),
-        mvu,
-        autoAllowed: () => settings().enabled && settings().autoDirector && !storyGenerating,
+        mvu: () => (isChatMuted(settings()) ? null : mvu()),
+        autoAllowed: () => settings().enabled && settings().autoDirector && !isChatMuted(settings()) && !storyGenerating,
+        chatMuted: () => isChatMuted(settings()),
         sceneChanged: coopSceneChanged,
         syncPrompts: () => syncMainInjection(),
         renderMessage: refreshCleanedMessage,
@@ -8356,6 +8505,7 @@ function init() {
     connectOracle();
     bindVariableInterception();
     bindDirectorSignals();
+    syncBookWithChatMute();
     syncMainInjection();
     void resolveMvu().then(async () => {
         // 缺失 → 装一份；已经装了但**版本旧了** → 按版本标记自动更新（先备份旧内容）。
@@ -8366,14 +8516,19 @@ function init() {
                 ifOlderVersion: !!settings().autoUpdateBook,
             });
         }
-        await ensureNamespace();
-        void coop.syncMvu();
-        // ★ 老存档的旧字段名（`史诗.总纲`）改掉 —— 两个存放位置都过一遍（见 0.21.1 的事故说明）。
-        if (!settings().onlyCoop) void migrateLegacyKeysBothScopes();
+        syncBookWithChatMute();
+        if (!isChatMuted(settings())) {
+            await ensureNamespace();
+            void coop.syncMvu();
+            // ★ 老存档的旧字段名（`史诗.总纲`）改掉 —— 两个存放位置都过一遍（见 0.21.1 的事故说明）。
+            if (!settings().onlyCoop) void migrateLegacyKeysBothScopes();
+        }
         syncMainInjection();
         if (!panel.hidden) render();
-        void evaluateDirector();
-        window.setTimeout(() => { if (!settings().onlyCoop) cleanupStatusEchoInChat({ notify: true }); }, 2500);
+        if (!isChatMuted(settings())) {
+            void evaluateDirector();
+            window.setTimeout(() => { if (!isChatMuted(settings()) && !settings().onlyCoop) cleanupStatusEchoInChat({ notify: true }); }, 2500);
+        }
     });
     try {
         eventSource?.on?.(event_types.CHAT_CHANGED, () => {
@@ -8382,20 +8537,29 @@ function init() {
             // 每次切聊天都清零节奏，下一次心跳会立刻补发支线 + 插曲（两次真实模型调用）。
             const s = settings();
             if (s.run.chatId !== chatKey()) { s.run.chatId = chatKey(); save(); }
-            void ensureNamespace();
+            syncBookWithChatMute();
+            syncMainInjection();
             injectWandEntry();          // 换聊天时菜单可能被 ST 重建过：顺手补一颗（幂等）
-            window.setTimeout(() => { void evaluateDirector(); }, AFTER_MVU_DELAY);
-            window.setTimeout(() => { if (!settings().onlyCoop) cleanupStatusEchoInChat({ notify: true }); }, 2500);
+            if (!isChatMuted(s)) {
+                void ensureNamespace();
+                window.setTimeout(() => { if (!isChatMuted(settings())) void evaluateDirector(); }, AFTER_MVU_DELAY);
+                window.setTimeout(() => { if (!isChatMuted(settings()) && !settings().onlyCoop) cleanupStatusEchoInChat({ notify: true }); }, 2500);
+            }
             if (!panel.hidden) render();
         });
         eventSource?.on?.(event_types.WORLDINFO_ENTRIES_LOADED, (groups) => {
-            if (!settings().onlyCoop) return;
+            const s = settings();
+            const muted = isChatMuted(s);
+            if (!muted && !s.onlyCoop) return;
             for (const key of ['globalLore', 'characterLore', 'chatLore', 'personaLore']) {
                 const entries = groups?.[key];
                 if (!Array.isArray(entries)) continue;
                 for (let i = entries.length - 1; i >= 0; i--) {
                     const entry = entries[i];
-                    if (entry?.world === PLUGIN_WORLD && /\[(?:mvu_update|InitVar)\]/i.test(String(entry.comment ?? entry.name ?? ''))) entries.splice(i, 1);
+                    if (entry?.world !== PLUGIN_WORLD) continue;
+                    if (muted || /\[(?:mvu_update|InitVar)\]/i.test(String(entry.comment ?? entry.name ?? ''))) {
+                        entries.splice(i, 1);
+                    }
                 }
             }
         });

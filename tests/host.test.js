@@ -91,7 +91,7 @@ function generationSandbox() {
     const begin=source.slice(source.indexOf('function generationBlockReason('),source.indexOf('/**\n * 用户点了「中断」'));
     const abort=source.slice(source.indexOf('function abortGenerate()'),source.indexOf('/**\n * ★ 0.27.13',source.indexOf('function abortGenerate()')));
     const abortFunction=abort.slice(0,abort.indexOf('\n\n\n/**'));
-    const context=vm.createContext({setInterval:()=>1,clearInterval:()=>{},console,Date,AbortController,esc:String,settings:()=>({onlyCoop:false})});
+    const context=vm.createContext({setInterval:()=>1,clearInterval:()=>{},console,Date,AbortController,esc:String,settings:()=>({onlyCoop:false}),isChatMuted:()=>false});
     vm.runInContext("let coop=null; let storyGenerating=false, storyGeneratingSince=0, genId=0, genAborted=false, genLabel='', genStartedAt=0, genChars=0, genTicker=null, genCtl=null, genAbortedAt=0; const GENERATE_WATCHDOG=240000; function renderBusyBar(){} function toast(){};\n"+begin+'\n'+abortFunction,context);
     return context;
 }

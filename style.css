@@ -142,8 +142,9 @@ dialog.sd-dialog .sd-log-actions { display: flex; gap: 8px; margin-top: 8px; }
     top: -10px;                 /* 抵消 .sd-body 的 padding-top，贴住滚动区上沿 */
     z-index: 2;
     display: flex;
-    align-items: center;
-    gap: 8px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
     border: 1px solid rgba(120, 200, 150, 0.5);
     border-radius: 9px;
     padding: 6px 9px;
@@ -156,7 +157,24 @@ dialog.sd-dialog .sd-log-actions { display: flex; gap: 8px; margin-top: 8px; }
     border-color: rgba(220, 140, 140, 0.5);
     background-image: linear-gradient(rgba(220, 140, 140, 0.11), rgba(220, 140, 140, 0.11));
 }
-#story-director-panel .sd-power {
+#story-director-panel .sd-powerbar.is-muted {
+    border-color: rgba(235, 165, 105, 0.65);
+    background-image: linear-gradient(rgba(235, 145, 90, 0.14), rgba(235, 145, 90, 0.14));
+}
+#story-director-panel .sd-power-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+#story-director-panel .sd-chat-mute-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 5px;
+    border-top: 1px dashed rgba(255, 255, 255, 0.14);
+}
+#story-director-panel .sd-power,
+#story-director-panel .sd-chat-mute-btn {
     display: flex;
     align-items: center;
     gap: 5px;
@@ -172,9 +190,11 @@ dialog.sd-dialog .sd-log-actions { display: flex; gap: 8px; margin-top: 8px; }
     flex: 0 0 auto;
     transition: background 0.14s ease, border-color 0.14s ease;
 }
-#story-director-panel .sd-power:hover { background: rgba(140, 170, 220, 0.22); }
+#story-director-panel .sd-power:hover,
+#story-director-panel .sd-chat-mute-btn:hover { background: rgba(140, 170, 220, 0.22); }
 #story-director-panel .sd-powerbar:not(.is-off) .sd-power { border-color: rgba(120, 200, 150, 0.75); color: rgb(155, 225, 180); }
 #story-director-panel .sd-powerbar.is-off .sd-power { border-color: rgba(220, 140, 140, 0.6); color: rgb(230, 170, 170); }
+#story-director-panel .sd-chat-mute-btn.is-muted { border-color: rgba(240, 165, 100, 0.78); color: rgb(250, 200, 145); background: rgba(220, 120, 60, 0.18); }
 #story-director-panel .sd-power-dot { font-size: 13px; line-height: 1; }
 #story-director-panel .sd-power-hint { font-size: 11px; line-height: 1.45; opacity: 0.72; }
 

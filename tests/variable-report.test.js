@@ -151,7 +151,7 @@ for(const injectContract of [false,true]) test('shared variable slot receives Co
     const report=reportContract([profile],null,{nonce:'current-turn'},false),slots={};
     const source=fs.readFileSync(new URL('../index.js',import.meta.url),'utf8');
     const start=source.indexOf('function syncMainInjection() {'),end=source.indexOf('\n}\n',start)+2;
-    const context=vm.createContext({settings:()=>({injectContract,injectDepth:4}),toNumber:(value,fallback)=>Number.isFinite(Number(value))?Number(value):fallback,syncInterludeWrites:()=>{},buildInjection:()=>'',
+    const context=vm.createContext({settings:()=>({injectContract,injectDepth:4}),isChatMuted:()=>false,toNumber:(value,fallback)=>Number.isFinite(Number(value))?Number(value):fallback,syncInterludeWrites:()=>{},buildInjection:()=>'',
         substitute:value=>value,renderContractSection,currentMode:()=> 'main',currentBeatLine:()=>'',landingByExtraModel:()=>false,
         rootOf:()=>({}),mainOf,beatsOf,currentBeat,
         SLOT:{main:'main',threads:'threads',interludes:'interludes',contract:'contract',coop:'coop'},

@@ -13,12 +13,14 @@ export function createCoopSystem(hooks={}) {
         events?.on?.(name,async(...args)=>{try {await handler(...args);}catch(error){runtime.notice(error);}});
     };
     const ready=()=>runtime.store.scope===host.scope()?(runtime.loading || Promise.resolve()):runtime.load();
+    const isMuted=()=>Boolean(host.chatMuted?.());
     on(types.CHAT_CHANGED || 'chat_id_changed',async()=>{await runtime.load();});
     for(const name of [types.WORLDINFO_SETTINGS_UPDATED || 'worldinfo_settings_updated',
         types.WORLDINFO_UPDATED || 'worldinfo_updated',types.CHARACTER_EDITED || 'character_edited']) {
         on(name,()=>runtime.invalidatePatchTag());
     }
     on(types.GENERATION_STARTED || 'generation_started',async(type,options,dryRun)=>{
+        if(isMuted()) return;
         if(dryRun || ['quiet','impersonate'].includes(type)) return;
         await ready();
         if(['swipe','regenerate','continue'].includes(type) && runtime.store.document) {
@@ -29,18 +31,21 @@ export function createCoopSystem(hooks={}) {
         }
     });
     on(types.GENERATION_AFTER_COMMANDS || 'GENERATION_AFTER_COMMANDS',async(type,options,dryRun)=>{
+        if(isMuted()) return;
         if(dryRun || ['quiet','impersonate'].includes(type)) return;
         await ready();await runtime.prepare();
     });
-    on(types.MESSAGE_SENT || 'message_sent',async()=>{await ready();await runtime.prepare();});
+    on(types.MESSAGE_SENT || 'message_sent',async()=>{if(isMuted()) return;await ready();await runtime.prepare();});
     on(types.CHARACTER_MESSAGE_RENDERED || 'character_message_rendered',async(index,type)=>{
+        if(isMuted()) return;
         if(type==='first_message') return;
         await ready();await runtime.afterMessage(index);
     });
     for(const name of [types.MESSAGE_EDITED,types.MESSAGE_SWIPED,types.MESSAGE_SWIPE_DELETED].filter(Boolean)) {
-        on(name,async()=>{await ready();runtime.store.reconcile();});
+        on(name,async()=>{if(isMuted()) return;await ready();runtime.store.reconcile();});
     }
     on(types.MESSAGE_DELETED || 'message_deleted',async()=>{
+        if(isMuted()) return;
         const scope=host.scope();
         // Capture this notification's deletions before a reload can replace the
         // message array while ready() waits for the current chat to finish loading.
@@ -50,6 +55,7 @@ export function createCoopSystem(hooks={}) {
         runtime.store.reconcile();await (pruning || runtime.store.pruneEvents());
     });
     on(types.GENERATION_ENDED || 'generation_ended',async()=>{
+        if(isMuted()) return;
         runtime.store.excluded.clear();
         if(runtime.store.document) runtime.store.reconcile();
     });
@@ -60,9 +66,9 @@ export function createCoopSystem(hooks={}) {
             try {await handler(...args);}catch(error){runtime.notice(error);}
         });
     };
-    mvuOn('mag_variable_update_ended',async variables=>{await runtime.receiveMvu(variables);void runtime.syncMvu();});
-    mvuOn('mag_before_message_update',context=>{runtime.syncMvu.updateLive(context?.variables);});
-    for(const name of ['mag_variable_initiailized','mag_variable_initialized']) mvuOn(name,()=>{void runtime.syncMvu();});
+    mvuOn('mag_variable_update_ended',async variables=>{if(isMuted()) return;await runtime.receiveMvu(variables);void runtime.syncMvu();});
+    mvuOn('mag_before_message_update',context=>{if(isMuted()) return;runtime.syncMvu.updateLive(context?.variables);});
+    for(const name of ['mag_variable_initiailized','mag_variable_initialized']) mvuOn(name,()=>{if(isMuted()) return;void runtime.syncMvu();});
     void runtime.load();
     globalThis.window.__storyDirectorCoop={
         open:ui.open,state:()=>runtime.state(),
